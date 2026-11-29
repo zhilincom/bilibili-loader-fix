@@ -2,7 +2,7 @@
 
 解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成“暂停等待加载”，并增强分片重试；同一片段重试超过 10 次后弹窗询问是否继续。
 
-此外还支持：全屏时自动隐藏右下角状态条、统计触发重试/暂停等待/拦截跳段的次数（可重置），以及通过油猴扩展菜单显示或隐藏页面 UI。
+同时直接监控音频 SourceBuffer，检测 B 站静音填充掩盖掉的音频空洞；支持全屏自动隐藏状态条、运行统计和油猴菜单显示/隐藏 UI。
 
 - 脚本文件：`bilibili-loader-fix.user.js`
 - 适用页面：`www.bilibili.com/video/*`、`/bangumi/play/*`、`/list/*`、`/medialist/play/*`、`/cheese/play/*`
@@ -101,7 +101,7 @@ i.setJumpGaps(!0);   // true
 
 ## 二、脚本做了什么
 
-脚本分三层工作：
+脚本分三层工作，并额外监控音频 SourceBuffer：
 
 ### 第一层：从源头关闭跳段
 
@@ -116,7 +116,8 @@ i.setJumpGaps(!0);   // true
 
 - 包装 `setFragmentLoaderRetryAttempts`，把分片重试次数至少抬到 **10 次**（可在设置面板修改）。
 - 固定重试间隔（默认 1000 ms）。
-- **在 XHR 层强制执行重试间隔**：dash.js 在部分错误分支（4xx/6xx、连接快速失败）会把重试延迟算成 0，`setFragmentLoaderRetryInterval` 覆盖不到，导致重试次数在几十毫秒内瞬间耗尽。脚本会 hook 分片 XHR，在 `onload` / `onerror` / `ontimeout` 回调入口记录失败时间，dash.js 随后发出的下一次重试 `send()` 会被强制延迟到“失败时间 + 重试间隔”之后。
+- **延迟 dash.js 的失败回调**：dash.js 在部分错误分支（4xx/6xx、连接快速失败）会把重试延迟算成 0，导致 `requestRetryed` 事件和重试计数在几十毫秒内快速累加，而实际请求还在排队。脚本会包装分片 XHR 的 `onload` / `onerror` / `ontimeout` / `onloadend`，失败时延迟“重试间隔”后再调用原始回调。这样 `requestRetryed`、重试计数和下一次 `send()` 会一起变慢。
+- 为避免与 dash.js 的连接超时冲突，回调延迟上限为 1500 ms；实际间隔可能再叠加 dash.js 自身的重试延迟。
 - 监听 `requestRetryed`：
   - 状态条显示“片段加载失败，正在重试 n/10”
   - 当 `retryTimes >= 10` 时弹窗：
@@ -140,11 +141,24 @@ i.setJumpGaps(!0);   // true
 
 另外，`timeupdate` 中会提前检查前方是否存在缓冲空洞（当前区间剩余不足 0.8 秒，且下一个区间起点至少晚 0.3 秒），提前暂停，避免播放器触发跳段。
 
+### 音频 SourceBuffer 监控
+
+音频和视频是独立的 DASH 流、独立的 SourceBuffer。`video.buffered` 是两者的并集，音频空洞会被视频缓冲掩盖，`currentTime` 也不会跳变，所以仅靠视频缓冲检查无法发现音频中断。
+
+脚本会：
+
+- Hook `MediaSource.prototype.addSourceBuffer`，按 `mimeType` 捕获音频 SourceBuffer。
+- 音频 `updateend` 后检查音频缓冲，250 ms 轮询兜底。
+- 监听 B 站的 `splitGapAfterAppendChunk`（音频 gap，静音填充之前）和 `paddingFramesSuccess`（音频 gap 已被静音填充）。
+- 当当前播放时间不在音频缓冲区内，或前方音频区间剩余不足 1.2 秒且存在大于 0.15 秒的空洞时，暂停等待。
+- 音频 gap 的恢复条件检查音频 SourceBuffer，而不是 `video.buffered`。
+- 如果 B 站已经用静音填充了音频 gap，会暂停并弹窗，提供“继续播放 / 跳过这一段”。
+
 ### 等待与恢复
 
 暂停后会：
 
-- 每 500 ms 检查缺失区间是否已经补上
+- 每 500 ms 检查缺失区间是否已经补上；视频 gap 检查 `video.buffered`，音频 gap 检查音频 SourceBuffer
 - 补上后自动恢复播放（如果暂停前正在播放）
 - 超过 15 秒仍未加载成功，弹窗询问：
   - **继续等待**
@@ -178,7 +192,7 @@ i.setJumpGaps(!0);   // true
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | 最大重试次数 | 10 | 单个分片的最大重试次数；达到后弹窗 |
-| 重试间隔 | 1000 ms | 脚本在 XHR 层强制的最小重试间隔；dash.js 自身可能用 0 延迟重试，这里会兜底 |
+| 重试间隔 | 1000 ms | 延迟 dash.js 失败回调的时间；实际间隔可能叠加 dash.js 自身重试延迟，回调延迟上限 1500 ms |
 | 等待超时 | 15 秒 | 暂停等待超过该时间后弹窗 |
 | 关闭播放器预判跳段 | 开启 | 包装 `setJumpGaps`，强制关闭主动跳段 |
 | 检测到跳段时自动暂停 | 开启 | 启用 `currentTime` 拦截和前方空洞检测 |
@@ -194,7 +208,7 @@ i.setJumpGaps(!0);   // true
 | 统计项 | 含义 |
 | --- | --- |
 | 触发重试 | 收到 `requestRetryed` 事件且 `retryTimes > 0` 的次数 |
-| 暂停等待 | 因缓冲空洞/跳段而进入暂停等待的次数 |
+| 暂停等待 | 因视频/音频缓冲空洞或跳段而进入暂停等待的次数 |
 | 拦截跳段 | `currentTime`/`fastSeek` 拦截跳段的次数 |
 
 点击“重置计数”或油猴菜单中的“重置断片统计”可清零。统计保存在 `localStorage` 的 `bili_loader_fix_stats_v1` 中，按站点累计。
@@ -230,6 +244,14 @@ window.__biliFix.state.core?.getJumpGaps?.()
 
 // 确认 dash.js 是否已被接管
 window.dashjs?.__biliFixPatched
+
+// 音频 SourceBuffer 监控状态
+window.__biliFix.state.audioSb
+window.__biliFix.state.audioSbReady
+window.__biliFix.state.audioSb?.buffered
+
+// 手动触发一次音频 gap 检查（调试用）
+window.__biliFix.checkAudioGap()
 
 // 运行统计
 window.__biliFix.state.stats
@@ -268,7 +290,9 @@ window.__biliFix.showRetryDialog(
 7. **全屏检测**：脚本通过 Fullscreen API（含 webkit 前缀）和 B 站播放器容器的全屏类名判断全屏状态。如果 B 站以后改用其他全屏实现，状态条可能不会自动隐藏；此时可用油猴菜单手动隐藏。
 8. **油猴菜单兼容性**：菜单项依赖 `GM_registerMenuCommand`。如果管理器不支持，菜单项不会出现，但仍可通过状态条或 `Alt+B` 打开设置面板。
 9. **统计持久化**：统计按站点保存在 `localStorage`，清除站点数据、换浏览器或使用隐私模式后会清零。
-10. **XHR 重试间隔**：间隔控制通过 hook `XMLHttpRequest` 实现，覆盖 dash.js 当前的主播放路径。如果 B 站以后改用 `fetch` 加载分片，间隔控制可能失效。
+10. **XHR 重试间隔**：延迟失败回调依赖 hook `XMLHttpRequest`，覆盖 dash.js 当前的主播放路径。如果 B 站以后改用 `fetch` 加载分片，这条路径可能失效。
+11. **音频 SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，需要刷新页面才能捕获音频 SourceBuffer。
+12. **多音轨/直播**：音频监控按最新的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
 
 ---
 
@@ -284,6 +308,9 @@ window.__biliFix.showRetryDialog(
 | 默认开启跳段 | `i.setJumpGaps(!0)` |
 | 重试事件 | `requestRetryed`，含 `retryTimes` |
 | 跳段事件 | `predictSeek`、`jumpMediaGap` |
+| 音频 gap 检测 | 日志 `Gap detected after append for type: audio` |
+| 音频静音填充 | `getPaddingFrames`，事件 `PADDING_FRAMES_SUCCESS` |
+| 音频 gap 事件 | `SPLIT_GAP_AFTER_APPEND_CHUNK`，含 `mediaType` |
 
 ---
 

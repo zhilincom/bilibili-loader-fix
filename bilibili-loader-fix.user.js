@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.1.2
+// @version      1.2.0
 // @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，超过 10 次弹窗询问是否继续；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
@@ -76,6 +76,13 @@
     lastStatus: '',
     stats: loadStats(),
     retrySendAt: new Map(),
+    audioSb: null,
+    audioSbMime: '',
+    audioSbReady: false,
+    audioUpdateTimer: null,
+    audioGapTimer: null,
+    audioGapCandidate: null,
+    paddingDialogAt: 0,
     fullscreenHidden: false,
     lastFullscreenState: null,
     ui: { bar: null, panel: null, dialog: null },
@@ -770,6 +777,8 @@
     on('bufferLoaded', onBufferLoaded);
     on('playbackSeeking', onPlaybackSeeking);
     on('playbackSeeked', onPlaybackSeeked);
+    on('splitGapAfterAppendChunk', onSplitGapAfterAppendChunk);
+    on('paddingFramesSuccess', onPaddingFramesSuccess);
 
     log('已接管 dash.js 核心实例', {
       jumpGaps: typeof core.getJumpGaps === 'function' ? core.getJumpGaps() : 'unknown',
@@ -928,12 +937,110 @@
     const originalSend = proto.send;
     const originalAbort = proto.abort;
 
+    function retryDelay() {
+      // dash.js 的连接超时最小约 2 秒；延迟超过 1.5 秒可能被它 abort。
+      return Math.min(config.retryInterval, 1500);
+    }
+
+    function isSuccessStatus(status) {
+      return (status >= 200 && status < 300) || status === 304;
+    }
+
+    function markFragmentResult(xhr, kind) {
+      const st = xhr.__biliFixReq;
+      if (!st || !st.isFragment || st.aborted) return;
+      if (kind === 'load' && isSuccessStatus(xhr.status)) {
+        state.retrySendAt.delete(st.key);
+        return;
+      }
+      if (kind !== 'load' || xhr.status === 0 || xhr.status >= 300) {
+        // 兜底：即使有路径绕过失败回调，下一次同 key 的 send 也会被延迟。
+        state.retrySendAt.set(st.key, Date.now() + retryDelay());
+      }
+    }
+
+    function clearDelay(xhr) {
+      const st = xhr.__biliFixReq;
+      if (!st) return;
+      if (st.retryTimer) {
+        clearTimeout(st.retryTimer);
+        st.retryTimer = null;
+      }
+      st.delayPending = false;
+      st.delayOriginal = null;
+      st.delayEvent = null;
+      st.pendingLoadEnd = null;
+    }
+
+    function wrapMainCallback(xhr, prop, kind) {
+      const current = xhr[prop];
+      if (current && current.__biliFixWrapped) return;
+      const original = current;
+      const wrapped = function (event) {
+        const st = xhr.__biliFixReq;
+        if (!st || !st.isFragment || st.aborted) {
+          if (typeof original === 'function') return original.call(xhr, event);
+          return;
+        }
+
+        const failed = kind !== 'load' || !isSuccessStatus(xhr.status);
+        markFragmentResult(xhr, kind);
+
+        if (!failed) {
+          if (typeof original === 'function') original.call(xhr, event);
+          return;
+        }
+
+        // 方案 A：失败时不立即回调 dash.js，而是延迟 retryDelay 后再执行
+        // 原始 onload/onerror/ontimeout。这样 requestRetryed、重试计数、
+        // 下一次 send 都会一起变慢，而不是只在 send 层被延迟。
+        if (st.retryTimer) clearTimeout(st.retryTimer);
+        st.delayPending = true;
+        st.delayOriginal = original;
+        st.delayEvent = event;
+        st.retryTimer = setTimeout(function () {
+          const currentState = xhr.__biliFixReq;
+          if (currentState !== st || st.aborted) return;
+          st.retryTimer = null;
+          st.delayPending = false;
+          const fn = st.delayOriginal;
+          const ev = st.delayEvent;
+          st.delayOriginal = null;
+          st.delayEvent = null;
+          if (typeof fn === 'function') fn.call(xhr, ev);
+          const endFn = st.pendingLoadEnd;
+          st.pendingLoadEnd = null;
+          if (typeof endFn === 'function') endFn.call(xhr, ev);
+        }, retryDelay());
+      };
+      wrapped.__biliFixWrapped = true;
+      xhr[prop] = wrapped;
+    }
+
+    function wrapLoadEnd(xhr) {
+      const current = xhr.onloadend;
+      if (current && current.__biliFixWrappedEnd) return;
+      const original = current;
+      const wrappedEnd = function (event) {
+        const st = xhr.__biliFixReq;
+        if (!st || !st.isFragment) {
+          if (typeof original === 'function') return original.call(xhr, event);
+          return;
+        }
+        if (st.delayPending) {
+          // 主回调被延迟，等延迟定时器执行完主回调后再调用原始 onloadend。
+          st.pendingLoadEnd = original;
+          return;
+        }
+        if (typeof original === 'function') return original.call(xhr, event);
+      };
+      wrappedEnd.__biliFixWrappedEnd = true;
+      xhr.onloadend = wrappedEnd;
+    }
+
     proto.open = function (method, url) {
       const st = this.__biliFixReq || (this.__biliFixReq = {});
-      if (st.delayTimer) {
-        clearTimeout(st.delayTimer);
-        st.delayTimer = null;
-      }
+      clearDelay(this);
       st.method = method;
       st.url = String(url == null ? '' : url);
       st.headers = {};
@@ -954,34 +1061,6 @@
       return originalSetRequestHeader.apply(this, arguments);
     };
 
-    function markFragmentResult(xhr, kind) {
-      const st = xhr.__biliFixReq;
-      if (!st || !st.isFragment || st.aborted) return;
-      const status = xhr.status;
-      if (kind === 'load' && ((status >= 200 && status < 300) || status === 304)) {
-        state.retrySendAt.delete(st.key);
-        return;
-      }
-      if (kind !== 'load' || status === 0 || status >= 300) {
-        // 在 dash.js 的错误回调里安排重试之前先记下延迟。
-        state.retrySendAt.set(st.key, Date.now() + config.retryInterval);
-      }
-    }
-
-    function wrapCallback(xhr, prop, kind) {
-      const current = xhr[prop];
-      if (current && current.__biliFixWrapped) return;
-      const original = current;
-      const wrapped = function (event) {
-        markFragmentResult(xhr, kind);
-        if (typeof original === 'function') {
-          return original.call(xhr, event);
-        }
-      };
-      wrapped.__biliFixWrapped = true;
-      xhr[prop] = wrapped;
-    }
-
     proto.send = function (body) {
       const xhr = this;
       const st = xhr.__biliFixReq;
@@ -992,11 +1071,11 @@
       st.key = url + '|' + (st.range || '');
       if (!st.isFragment) return originalSend.apply(xhr, arguments);
 
-      // 必须在 dash.js 的 onload/onerror 回调执行前包装：它会在回调里
-      // 用 setTimeout(..., 0) 安排下一次重试，这里先把失败时间记下来。
-      wrapCallback(xhr, 'onload', 'load');
-      wrapCallback(xhr, 'onerror', 'error');
-      wrapCallback(xhr, 'ontimeout', 'timeout');
+      // 必须在 dash.js 的 onload/onerror 回调执行前包装。
+      wrapMainCallback(xhr, 'onload', 'load');
+      wrapMainCallback(xhr, 'onerror', 'error');
+      wrapMainCallback(xhr, 'ontimeout', 'timeout');
+      wrapLoadEnd(xhr);
 
       const now = Date.now();
       const nextAllowed = state.retrySendAt.get(st.key) || 0;
@@ -1025,11 +1104,182 @@
           clearTimeout(st.delayTimer);
           st.delayTimer = null;
         }
+        clearDelay(this);
       }
       return originalAbort.apply(this, arguments);
     };
 
-    log('已启用 XHR 分片重试间隔控制');
+    log('已启用 XHR 分片重试间隔控制（延迟失败回调）');
+  }
+
+  /* =========================================================================
+   * 音频 SourceBuffer 监控
+   * -------------------------------------------------------------------------
+   * 音频和视频是独立的 SourceBuffer。video.buffered 是并集，音频空洞会被
+   * 视频缓冲掩盖，currentTime 也不会跳变。这里直接检查音频 SourceBuffer，
+   * 并通过 updateend / B 站 gap 事件 / 250ms 轮询三层触发。
+   * ======================================================================= */
+
+  function hookAudioSourceBuffers() {
+    const MS = pageWindow.MediaSource;
+    if (!MS || !MS.prototype || MS.prototype.__biliFixSbHooked) return;
+    const proto = MS.prototype;
+    proto.__biliFixSbHooked = true;
+    const originalAdd = proto.addSourceBuffer;
+
+    proto.addSourceBuffer = function (mime) {
+      const sb = originalAdd.apply(this, arguments);
+      try {
+        const type = String(mime || '');
+        if (/^audio\//i.test(type)) {
+          state.audioSb = sb;
+          state.audioSbMime = type;
+          state.audioSbReady = false;
+          state.audioGapCandidate = null;
+          try { sb.addEventListener('updateend', onAudioSourceUpdateEnd); } catch (err) {}
+          try { sb.addEventListener('error', onAudioSourceError); } catch (err) {}
+          log('捕获音频 SourceBuffer', type);
+        }
+      } catch (err) {
+        warn('捕获音频 SourceBuffer 失败', err);
+      }
+      return sb;
+    };
+  }
+
+  function onAudioSourceUpdateEnd() {
+    const sb = state.audioSb;
+    if (!sb || !sb.buffered) return;
+    try {
+      if (!state.audioSbReady && sb.buffered.length > 0) state.audioSbReady = true;
+    } catch (err) {}
+    if (state.audioUpdateTimer) clearTimeout(state.audioUpdateTimer);
+    state.audioUpdateTimer = setTimeout(function () {
+      state.audioUpdateTimer = null;
+      checkAudioGap();
+    }, 80);
+  }
+
+  function onAudioSourceError(event) {
+    warn('音频 SourceBuffer 错误', event);
+    showStatus('音频缓冲出现错误，等待恢复…', 'warn', 4000);
+  }
+
+  function getRangeInfo(source, time) {
+    if (!source || !source.buffered) return null;
+    try {
+      for (let i = 0; i < source.buffered.length; i++) {
+        const start = source.buffered.start(i);
+        const end = source.buffered.end(i);
+        if (time >= start - 0.1 && time <= end + 0.1) return { start, end, index: i };
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  function getMaxBufferedEnd(source) {
+    if (!source || !source.buffered) return 0;
+    let max = 0;
+    try {
+      for (let i = 0; i < source.buffered.length; i++) {
+        const end = source.buffered.end(i);
+        if (end > max) max = end;
+      }
+    } catch (err) {}
+    return max;
+  }
+
+  function checkAudioGap() {
+    if (!config.autoPauseOnGap) return;
+    const video = getVideo();
+    const sb = state.audioSb;
+    if (!video || !sb || !state.audioSbReady) return;
+    if (video.paused || video.ended || video.readyState < 2) return;
+    if (state.pendingGap) return;
+    if (Date.now() < state.userSeekUntil) return;
+    if (video.currentTime < 0.5) return;
+
+    let buffered;
+    try { buffered = sb.buffered; } catch (err) { return; }
+    if (!buffered || buffered.length === 0) return;
+
+    const current = video.currentTime;
+    const info = getRangeInfo(sb, current);
+
+    if (!info) {
+      // 当前时间不在音频缓冲区内。等下一次检查确认，避免正常 append 瞬时间隙。
+      if (state.audioGapCandidate && state.audioGapCandidate.type === 'missing' &&
+          Math.abs(state.audioGapCandidate.current - current) < 1.5) {
+        state.audioGapCandidate = null;
+        pauseForGap(video, '音频片段缺失，已暂停等待加载', current, 'audio', current);
+      } else {
+        state.audioGapCandidate = { type: 'missing', current, at: Date.now() };
+      }
+      return;
+    }
+
+    const nextStart = getNextBufferedStart(sb, info.end);
+    const gap = nextStart != null ? nextStart - info.end : 0;
+    const remaining = info.end - current;
+
+    if (remaining < 1.2 && gap > 0.15 && nextStart - current < 8) {
+      if (state.audioGapCandidate && state.audioGapCandidate.type === 'ahead' &&
+          Math.abs(state.audioGapCandidate.end - info.end) < 0.5) {
+        state.audioGapCandidate = null;
+        pauseForGap(video, '前方音频片段缺失，已暂停等待加载', nextStart, 'audio', info.end);
+      } else {
+        state.audioGapCandidate = { type: 'ahead', end: info.end, nextStart, at: Date.now() };
+      }
+      return;
+    }
+
+    state.audioGapCandidate = null;
+
+    // 音频缓冲明显落后视频，且当前音频快耗尽时暂停等待。
+    const audioEnd = getMaxBufferedEnd(sb);
+    const videoEnd = getMaxBufferedEnd(video);
+    if (videoEnd - audioEnd > 2 && remaining < 1.2) {
+      pauseForGap(video, '音频缓冲落后于视频，已暂停等待加载', audioEnd, 'audio', audioEnd);
+    }
+  }
+
+  function onSplitGapAfterAppendChunk(event) {
+    if (!config.autoPauseOnGap || !event) return;
+    if (event.mediaType !== 'audio') return;
+    const from = Number(event.from);
+    const to = Number(event.to);
+    if (!isFiniteNumber(from) || !isFiniteNumber(to)) return;
+    if (to - from < 0.15) return; // 过滤 append 过程中的微小间隙
+    const video = getVideo();
+    if (!video || video.paused || state.pendingGap) return;
+    const current = video.currentTime;
+    if (from > current + 8 || to < current - 1) return;
+    pauseForGap(video, '检测到音频缓冲空洞，已暂停等待加载', to, 'audio', from);
+  }
+
+  function onPaddingFramesSuccess(event) {
+    if (!event || event.mediaType !== 'audio') return;
+    const start = Number(event.start);
+    const end = Number(event.end);
+    if (!isFiniteNumber(start) || !isFiniteNumber(end) || end - start < 0.15) return;
+    const video = getVideo();
+    if (!video || state.pendingGap) return;
+    if (video.currentTime < start - 1 || video.currentTime > end + 1) return;
+    if (Date.now() - state.paddingDialogAt < 10000) return;
+    state.paddingDialogAt = Date.now();
+    try { video.pause(); } catch (err) {}
+    showStatus('音频空洞已被静音填充，已暂停', 'warn', 0);
+    enqueueDialog({
+      title: '音频中断已被填充',
+      message: '播放器用静音填充了一段缺失的音频（' + fmtTime(start) + ' - ' + fmtTime(end) + '）。\n可以继续播放，或跳过这一段。',
+      buttons: [
+        { text: '继续播放', value: 'play', primary: true },
+        { text: '跳过这一段', value: 'skip' },
+      ],
+    }).then(function (choice) {
+      if (choice === 'skip') skipGap(video);
+      else if (choice === 'play') video.play().catch(function () {});
+    });
   }
 
   function shouldBlockGapSeek(video, target) {
@@ -1068,7 +1318,7 @@
     pauseForGap(video, '已拦截播放器跳过未加载片段，暂停等待加载', target);
   }
 
-  function pauseForGap(video, reason, target) {
+  function pauseForGap(video, reason, target, media, watchFrom) {
     if (!video) return;
     const now = Date.now();
     if (state.pendingGap && now - state.pendingGap.at < 1500) {
@@ -1084,6 +1334,8 @@
       to: isFiniteNumber(target) ? target : null,
       at: now,
       reason: reason || '检测到未加载片段',
+      media: media || 'video',
+      watchFrom: isFiniteNumber(watchFrom) ? watchFrom : video.currentTime,
     };
     state.wasPlaying = !video.paused;
     bumpStat('waits');
@@ -1155,9 +1407,12 @@
         stopWatchdog();
         return;
       }
-      const from = state.pendingGap.from;
-      // gap 被补上：当前时间后 0.4 秒已经进入缓冲。
-      if (isBuffered(currentVideo, from + 0.4, 0.5)) {
+      const gap = state.pendingGap;
+      const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
+      // 音频 gap 必须检查音频 SourceBuffer；video.buffered 是音视频并集，
+      // 会掩盖音频空洞，导致误判为已恢复。
+      const buffer = gap.media === 'audio' ? state.audioSb : currentVideo;
+      if (isBuffered(buffer, watchFrom + 0.4, 0.5)) {
         stopWatchdog();
         state.pendingGap = null;
         showStatus('片段已加载，继续播放', 'ok', 3000);
@@ -1180,6 +1435,14 @@
     }
   }
 
+  function isPendingGapBuffered(video) {
+    const gap = state.pendingGap;
+    if (!gap) return false;
+    const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
+    const buffer = gap.media === 'audio' ? state.audioSb : video;
+    return isBuffered(buffer, watchFrom + 0.4, 0.5);
+  }
+
   function resetGapState() {
     stopWatchdog();
     state.pendingGap = null;
@@ -1189,10 +1452,12 @@
 
   function skipGap(video) {
     if (!video) return;
+    const gap = state.pendingGap;
+    const source = gap && gap.media === 'audio' && state.audioSb ? state.audioSb : video;
     const current = video.currentTime;
-    const end = getBufferedEnd(video, current);
+    const end = getBufferedEnd(source, current);
     const duration = isFinite(video.duration) && video.duration > 0 ? video.duration : current + 10;
-    let target = getNextBufferedStart(video, end);
+    let target = getNextBufferedStart(source, end);
     if (target == null) target = Math.min(duration, current + 10);
     target = Math.max(0, Math.min(target + 0.05, duration - 0.1));
     state.pendingGap = null;
@@ -1388,7 +1653,7 @@
     const video = state.video;
     if (!video) return;
     if (state.pendingGap) {
-      if (isBuffered(video, state.pendingGap.from + 0.4, 0.5)) {
+      if (isPendingGapBuffered(video)) {
         stopWatchdog();
         state.pendingGap = null;
         showStatus('片段已加载，继续播放', 'ok', 3000);
@@ -1433,7 +1698,7 @@
   function onProgress() {
     const video = state.video;
     if (!video || !state.pendingGap) return;
-    if (isBuffered(video, state.pendingGap.from + 0.4, 0.5)) {
+    if (isPendingGapBuffered(video)) {
       stopWatchdog();
       state.pendingGap = null;
       showStatus('片段已加载，继续播放', 'ok', 3000);
@@ -1453,7 +1718,7 @@
       return;
     }
 
-    if (isBuffered(video, state.pendingGap.from + 0.4, 0.5)) {
+    if (isPendingGapBuffered(video)) {
       stopWatchdog();
       state.pendingGap = null;
       showStatus('片段已加载，继续播放', 'ok', 3000);
@@ -1563,6 +1828,14 @@
       clearTimeout(state.nudgeTimer);
       state.nudgeTimer = null;
     }
+    if (state.audioGapTimer) {
+      clearInterval(state.audioGapTimer);
+      state.audioGapTimer = null;
+    }
+    if (state.audioUpdateTimer) {
+      clearTimeout(state.audioUpdateTimer);
+      state.audioUpdateTimer = null;
+    }
   }
 
   /* =========================================================================
@@ -1589,8 +1862,13 @@
     registerMenuCommands();
     state.player = getPlayer();
     hookXhrRetry();
+    hookAudioSourceBuffers();
     hookDashjs();
     hookCurrentTime();
+
+    // 250ms 兜底轮询；音频 SourceBuffer 的 updateend 和 B 站 gap 事件
+    // 是主触发路径，轮询只用于防止漏绑/短暂事件窗口。
+    state.audioGapTimer = setInterval(checkAudioGap, 250);
 
     if (pageDocument.readyState === 'loading') {
       pageDocument.addEventListener('DOMContentLoaded', initUI, { once: true });
@@ -1628,6 +1906,8 @@
       bumpStat,
       updateStatsUI,
       defaultStatusText,
+      checkAudioGap,
+      hookAudioSourceBuffers,
     };
   }
 
