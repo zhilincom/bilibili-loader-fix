@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.2.0
+// @version      1.2.1
 // @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，超过 10 次弹窗询问是否继续；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
@@ -76,6 +76,9 @@
     lastStatus: '',
     stats: loadStats(),
     retrySendAt: new Map(),
+    retryDoneAt: new Map(),     // 分片身份 -> 上一次请求完成时刻
+    retryRecords: new Map(),    // 分片身份 -> { count, lastEffectiveAt }
+    runtimeMaxRetries: config.maxRetries, // 页面内临时上限，不写 localStorage
     audioSb: null,
     audioSbMime: '',
     audioSbReady: false,
@@ -517,7 +520,7 @@
         <button class="bili-fix-btn bili-fix-btn-primary" data-action="save">保存</button>
         <button class="bili-fix-btn" data-action="defaults">恢复默认</button>
       </div>
-      <div class="bili-fix-hint">修改重试次数后，对之后发起的片段请求生效；当前失败片段会自动重新请求。</div>
+      <div class="bili-fix-hint">修改重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只提高当前页面的上限，刷新后恢复。</div>
     `;
     panel.addEventListener('click', (event) => {
       const action = event.target && event.target.getAttribute && event.target.getAttribute('data-action');
@@ -564,6 +567,8 @@
     config.autoPauseOnGap = !!($('bili-fix-auto-pause') && $('bili-fix-auto-pause').checked);
     config.showStatus = !!($('bili-fix-show-status') && $('bili-fix-show-status').checked);
     config.debug = !!($('bili-fix-debug') && $('bili-fix-debug').checked);
+    // 面板保存的是持久化配置；同时把页面内临时上限重置为保存值。
+    state.runtimeMaxRetries = config.maxRetries;
     saveConfig();
     applyCoreSettings();
     updateBarVisibility();
@@ -575,6 +580,7 @@
 
   function resetSettingsToDefaults() {
     Object.assign(config, DEFAULTS);
+    state.runtimeMaxRetries = config.maxRetries;
     saveConfig();
     applyCoreSettings();
     updateBarVisibility();
@@ -740,10 +746,11 @@
       try {
         const originalSetRetryAttempts = core.setFragmentLoaderRetryAttempts;
         core.setFragmentLoaderRetryAttempts = function (value) {
-          const wanted = Math.max(parseInt(value, 10) || 0, config.maxRetries);
+          // 动态读取运行时上限，弹窗提高上限后下一次调用也能生效。
+          const wanted = Math.max(parseInt(value, 10) || 0, effectiveMaxRetries());
           return originalSetRetryAttempts.call(this, wanted);
         };
-        core.setFragmentLoaderRetryAttempts(config.maxRetries);
+        core.setFragmentLoaderRetryAttempts(effectiveMaxRetries());
       } catch (err) {
         warn('包装 setFragmentLoaderRetryAttempts 失败', err);
       }
@@ -791,7 +798,7 @@
     if (!core) return;
     try {
       if (typeof core.setFragmentLoaderRetryAttempts === 'function') {
-        core.setFragmentLoaderRetryAttempts(config.maxRetries);
+        core.setFragmentLoaderRetryAttempts(effectiveMaxRetries());
       }
       if (typeof core.setFragmentLoaderRetryInterval === 'function') {
         core.setFragmentLoaderRetryInterval(config.retryInterval);
@@ -808,25 +815,85 @@
    * 核心事件处理
    * ======================================================================= */
 
-  function makeRetryKey(event) {
-    return [event && event.url, event && event.range, event && event.mediaType].join('|');
+  // 分片身份：同一分片换 CDN 线路时只有域名/查询串变化，文件名和字节范围不变。
+  // 用「文件名|Range」做键，重试节流和计数才能跨线路生效。
+  // 注意：XHR 层的 Range 头是 "bytes=0-100"，播放器事件里是 "0-100"，必须归一化。
+  function retryIdentity(url, range) {
+    const raw = String(url == null ? '' : url).trim();
+    if (!raw) return '';
+    const noQuery = raw.split('#')[0].split('?')[0];
+    const name = noQuery.split('/').pop() || noQuery;
+    const normalizedRange = String(range == null ? '' : range)
+      .replace(/^bytes\s*=\s*/i, '')
+      .trim();
+    return name + '|' + normalizedRange;
+  }
+
+  function effectiveMaxRetries() {
+    return state.runtimeMaxRetries;
+  }
+
+  // 把同一分片的下一次发送推迟到「上次请求完成 + 重试间隔」之后。
+  // B 站播放器在 4xx/6xx、连接超时等分支会用 0 延迟重发，
+  // 只延迟失败回调不够，必须在发送层兜底。
+  // 基准用请求完成时刻而不是事件时刻，正常路径（回调已经延迟了 1 秒）
+  // 不会叠成 2 秒；绕过回调的路径则由这里补齐 1 秒。
+  function holdRetrySend(url, range, delayMs) {
+    const identity = retryIdentity(url, range);
+    if (!identity) return;
+    const now = Date.now();
+    const doneAt = state.retryDoneAt.get(identity) || 0;
+    const base = doneAt > 0 && doneAt <= now ? doneAt : now;
+    const target = Math.max(now, base + clamp(Number(delayMs) || 0, 0, 1500));
+    const current = state.retrySendAt.get(identity) || 0;
+    if (target > current) state.retrySendAt.set(identity, target);
   }
 
   function onRequestRetryed(event) {
     const times = Number(event && event.retryTimes) || 0;
-    const key = makeRetryKey(event);
-    log('requestRetryed', times, event);
+    const identity = retryIdentity(event && event.url, event && event.range);
+    const now = Date.now();
+    if (!identity) {
+      log('requestRetryed 缺少可识别的分片 URL', event);
+      return;
+    }
 
-    if (times > 0) {
+    // 无论播放器内部怎么安排重试，同一分片的下一次网络请求至少隔 retryInterval。
+    holdRetrySend(event && event.url, event && event.range, config.retryInterval);
+
+    // 播放器在 abort/连接超时等路径会在几十毫秒内连发多次事件，但实际请求
+    // 已被发送层节流。这里只把「间隔达到阈值」的事件算作一次有效重试，
+    // 状态条和弹窗都用有效次数，不再用播放器给的 retryTimes。
+    let record = state.retryRecords.get(identity);
+    if (!record) {
+      record = { count: 0, lastEffectiveAt: 0 };
+      state.retryRecords.set(identity, record);
+    }
+    // 同一分片长时间没有重试事件（例如用户暂停很久）后重新开始计数，
+    // 阈值放宽到 15 秒，避免慢网络下把正常累计误清零。
+    const resetGap = Math.max(config.retryInterval * 10, 15000);
+    if (record.count > 0 && now - record.lastEffectiveAt > resetGap) {
+      record.count = 0;
+    }
+    const minGap = Math.max(200, config.retryInterval * 0.6);
+    const effective = !record.lastEffectiveAt || now - record.lastEffectiveAt >= minGap;
+    if (effective) {
+      record.count += 1;
+      record.lastEffectiveAt = now;
+    }
+
+    log('requestRetryed', times, { identity, effective, count: record.count }, event);
+
+    if (times > 0 && effective) {
       bumpStat('retries');
       if (!state.pendingGap) {
-        showStatus('片段加载失败，正在重试 ' + times + '/' + config.maxRetries, 'warn', 3500);
+        showStatus('片段加载失败，正在重试 ' + record.count + '/' + effectiveMaxRetries(), 'warn', 3500);
       }
     }
 
-    if (times >= config.maxRetries && !state.retryDialogKeys.has(key)) {
-      state.retryDialogKeys.add(key);
-      showRetryDialog(event, times, key);
+    if (record.count >= effectiveMaxRetries() && !state.retryDialogKeys.has(identity)) {
+      state.retryDialogKeys.add(identity);
+      showRetryDialog(event, record.count, identity);
     }
   }
 
@@ -950,13 +1017,33 @@
       const st = xhr.__biliFixReq;
       if (!st || !st.isFragment || st.aborted) return;
       if (kind === 'load' && isSuccessStatus(xhr.status)) {
-        state.retrySendAt.delete(st.key);
-        return;
+        // 请求成功：清掉节流与有效重试计数，下一次失败从 0 开始。
+        state.retrySendAt.delete(st.identity);
+        state.retryDoneAt.delete(st.identity);
+        state.retryDialogKeys.delete(st.identity);
+        if (st.identity) state.retryRecords.delete(st.identity);
       }
-      if (kind !== 'load' || xhr.status === 0 || xhr.status >= 300) {
-        // 兜底：即使有路径绕过失败回调，下一次同 key 的 send 也会被延迟。
-        state.retrySendAt.set(st.key, Date.now() + retryDelay());
-      }
+      // 失败时不在回调里设置发送冷却，统一由 readystatechange 记录完成时间，
+      // 避免「回调延迟 1 秒 + 发送延迟 1 秒」叠加成 2 秒。
+    }
+
+    // 记录每个分片请求的完成时刻（不论成功、失败、abort、超时）。
+    // requestRetryed 事件用它计算「下一次发送最早时间」：完成时刻 + 重试间隔。
+    function watchFragmentDone(xhr) {
+      const st = xhr.__biliFixReq;
+      if (!st || st.doneHooked) return;
+      st.doneHooked = true;
+      xhr.addEventListener('readystatechange', function () {
+        if (xhr.readyState !== 4 || !st.isFragment) return;
+        if (isSuccessStatus(xhr.status)) {
+          state.retryDoneAt.delete(st.identity);
+          state.retrySendAt.delete(st.identity);
+          state.retryDialogKeys.delete(st.identity);
+          if (st.identity) state.retryRecords.delete(st.identity);
+          return;
+        }
+        if (st.identity) state.retryDoneAt.set(st.identity, Date.now());
+      });
     }
 
     function clearDelay(xhr) {
@@ -1032,6 +1119,20 @@
           st.pendingLoadEnd = original;
           return;
         }
+        // abort 或连接超时收尾时不会走 onload/onerror，这里同样要把失败
+        // 通知（dash.js 的 onend）推迟到重试间隔之后，否则播放器会立即重发。
+        if (xhr.readyState === 4 && !isSuccessStatus(xhr.status)) {
+          st.delayPending = true;
+          if (st.retryTimer) clearTimeout(st.retryTimer);
+          st.retryTimer = setTimeout(function () {
+            const currentState = xhr.__biliFixReq;
+            if (currentState !== st) return;
+            st.retryTimer = null;
+            st.delayPending = false;
+            if (typeof original === 'function') original.call(xhr, event);
+          }, retryDelay());
+          return;
+        }
         if (typeof original === 'function') return original.call(xhr, event);
       };
       wrappedEnd.__biliFixWrappedEnd = true;
@@ -1047,7 +1148,7 @@
       st.range = '';
       st.aborted = false;
       st.isFragment = false;
-      st.key = '';
+      st.identity = '';
       return originalOpen.apply(this, arguments);
     };
 
@@ -1068,7 +1169,7 @@
 
       const url = st.url || '';
       st.isFragment = /\.m4s(?:$|[?#])/i.test(url) || /upgcxcode/i.test(url);
-      st.key = url + '|' + (st.range || '');
+      st.identity = retryIdentity(url, st.range);
       if (!st.isFragment) return originalSend.apply(xhr, arguments);
 
       // 必须在 dash.js 的 onload/onerror 回调执行前包装。
@@ -1076,9 +1177,10 @@
       wrapMainCallback(xhr, 'onerror', 'error');
       wrapMainCallback(xhr, 'ontimeout', 'timeout');
       wrapLoadEnd(xhr);
+      watchFragmentDone(xhr);
 
       const now = Date.now();
-      const nextAllowed = state.retrySendAt.get(st.key) || 0;
+      const nextAllowed = state.retrySendAt.get(st.identity) || 0;
       if (now < nextAllowed) {
         if (st.delayTimer) clearTimeout(st.delayTimer);
         st.delayTimer = setTimeout(function () {
@@ -1099,6 +1201,11 @@
     proto.abort = function () {
       const st = this.__biliFixReq;
       if (st) {
+        // abort 的 readystatechange 可能晚于播放器的重试事件到达，
+        // 这里同步记录完成时刻，保证重试节流以本次 abort 为基准。
+        if (st.isFragment && st.identity) {
+          state.retryDoneAt.set(st.identity, Date.now());
+        }
         st.aborted = true;
         if (st.delayTimer) {
           clearTimeout(st.delayTimer);
@@ -1578,7 +1685,7 @@
     enqueueDialog({
       title: '片段加载持续失败',
       message: mediaType + '片段已连续重试 ' + times + ' 次仍未成功。' + range +
-        '\n\n继续重试会提高重试上限，并重新请求当前片段；跳过则会放弃缺失片段，声音和画面可能出现不连续。',
+        '\n\n继续重试会临时提高当前页面的重试上限（不会保存，刷新后恢复原值），并重新请求当前片段；跳过则会放弃缺失片段，声音和画面可能出现不连续。',
       buttons: [
         { text: '继续重试', value: 'retry', primary: true },
         { text: '跳过这一段', value: 'skip' },
@@ -1587,12 +1694,11 @@
     }).then((choice) => {
       state.retryDialogKeys.delete(key);
       if (choice === 'retry') {
-        config.maxRetries = clamp(config.maxRetries + 10, 1, 100);
-        saveConfig();
-        syncPanelFromConfig();
+        // 只提高页面内运行时上限，不写 localStorage；刷新后从持久化配置恢复。
+        state.runtimeMaxRetries = clamp(state.runtimeMaxRetries + 10, 1, 100);
         applyCoreSettings();
         retryCurrentFragment();
-        showStatus('重试上限已提高到 ' + config.maxRetries + ' 次', 'ok', 4000);
+        showStatus('本次播放的重试上限已提高到 ' + state.runtimeMaxRetries + ' 次（刷新后恢复）', 'ok', 4000);
       } else if (choice === 'skip') {
         skipGap(getVideo());
       } else {
@@ -1896,6 +2002,9 @@
       skipGap: () => skipGap(getVideo()),
       retryCurrentFragment,
       applyCoreSettings,
+      effectiveMaxRetries,
+      holdRetrySend,
+      retryIdentity,
       saveConfig,
       openSettings,
       closeSettings,

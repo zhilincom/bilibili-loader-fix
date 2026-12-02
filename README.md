@@ -54,6 +54,20 @@ B 站新版 BPX 播放器内部使用的是**定制版 dash.js**：
 
 也就是说，B 站本身有重试，但默认次数有限（通常是 3 次左右）。网络抖动稍长，分片就会被放弃，`buffered` 中留下空洞。
 
+#### 重试间隔其实由播放器自己算
+
+`setFragmentLoaderRetryInterval` 只把值写进配置表（`R[MEDIA_SEGMENT_TYPE]`），但定制版 `HTTPLoader` 的失败处理函数并没有读它（对 2026-12 线上 `core.9a572421.js` 的静态分析），而是按当前请求的情况自己算延迟：
+
+| 失败情况 | 播放器安排下一次重试的延迟 |
+| --- | --- |
+| HTTP 4xx / 6xx | **0 ms**（事件和重发都立即） |
+| 连接超时 / 下载超时 | 直接调用失败处理，**0 ms** |
+| 快速失败（<50 ms）且是第 0–2 个分片或页面打开前 10 秒 | `10 ms × (重试次数 + 1)` |
+| 快速失败（<50 ms）其他情况 | `1000 ms × (重试次数 + 1)`（逐次递增） |
+| 其他失败（耗时 >50 ms 的 5xx / 网络错误） | **0 ms** |
+
+所以「重试间隔 1000 ms」不能靠设置播放器参数实现，只能在 XHR 发送层兜底。另外，暂停很久后恢复播放时，播放器会同时调度当前分片和后续预取分片（视频、音频各一路），如果分片地址已过期（403）或连接失效，多路请求会一起失败、一起重试；状态条原先显示的是**全局累计事件数**，多路并行时每秒涨好几个，看起来就像「疯涨」。
+
 ### 3. 为什么播放时会“直接跳过”
 
 dash.js 里有两个会**主动 seek** 的机制，它们才是“跳过”的直接原因：
@@ -115,13 +129,13 @@ i.setJumpGaps(!0);   // true
 ### 第二层：增强重试 + 弹窗
 
 - 包装 `setFragmentLoaderRetryAttempts`，把分片重试次数至少抬到 **10 次**（可在设置面板修改）。
-- 固定重试间隔（默认 1000 ms）。
-- **延迟 dash.js 的失败回调**：dash.js 在部分错误分支（4xx/6xx、连接快速失败）会把重试延迟算成 0，导致 `requestRetryed` 事件和重试计数在几十毫秒内快速累加，而实际请求还在排队。脚本会包装分片 XHR 的 `onload` / `onerror` / `ontimeout` / `onloadend`，失败时延迟“重试间隔”后再调用原始回调。这样 `requestRetryed`、重试计数和下一次 `send()` 会一起变慢。
-- 为避免与 dash.js 的连接超时冲突，回调延迟上限为 1500 ms；实际间隔可能再叠加 dash.js 自身的重试延迟。
+- **发送层节流**：记录每个分片请求的完成时刻（成功、失败、abort、超时都记录），收到 `requestRetryed` 时把「同一分片的下一次发送」推迟到「完成时刻 + 重试间隔」。B 站播放器在 4xx/6xx、连接超时、abort 后立即重试等路径上会使用 0 延迟，只延迟 XHR 失败回调覆盖不到，必须在发送层兜底。
+- **失败回调延迟**：同时包装分片 XHR 的 `onload` / `onerror` / `ontimeout` / `onloadend`，失败时延迟「重试间隔」后再调用原始回调；回调延迟上限 1500 ms，避免与 dash.js 的连接超时冲突。
+- **有效重试计数**：播放器在 abort/超时等路径会在几十毫秒内连发多次 `requestRetryed`，但实际请求已被发送层节流。脚本只把「距上次有效事件达到间隔」的事件算作一次有效重试，状态条显示的是单分片有效次数，不再使用播放器给的 `retryTimes`，也不会因事件连发而疯涨。
 - 监听 `requestRetryed`：
-  - 状态条显示“片段加载失败，正在重试 n/10”
-  - 当 `retryTimes >= 10` 时弹窗：
-    - **继续重试**：上限 +10，保存设置，并重新请求当前片段
+  - 状态条显示「片段加载失败，正在重试 n/上限」
+  - 当有效次数达到上限时弹窗：
+    - **继续重试**：临时把当前页面的上限 +10（**不写入 localStorage**，刷新后恢复），并重新请求当前片段
     - **跳过这一段**：seek 到下一个已缓冲区间
     - **暂停等待**：暂停在当前时间，等待加载
 
@@ -191,8 +205,8 @@ i.setJumpGaps(!0);   // true
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| 最大重试次数 | 10 | 单个分片的最大重试次数；达到后弹窗 |
-| 重试间隔 | 1000 ms | 延迟 dash.js 失败回调的时间；实际间隔可能叠加 dash.js 自身重试延迟，回调延迟上限 1500 ms |
+| 最大重试次数 | 10 | 单个分片的最大重试次数；达到后弹窗。弹窗里的「继续重试」只临时提高当前页面的上限，不写入配置，刷新后恢复 |
+| 重试间隔 | 1000 ms | 同一分片两次网络请求的最小间隔（以请求完成时刻为基准）；失败回调也按这个时间延迟。为避免与播放器约 2 秒的连接超时冲突，两者实际生效上限都是 1500 ms |
 | 等待超时 | 15 秒 | 暂停等待超过该时间后弹窗 |
 | 关闭播放器预判跳段 | 开启 | 包装 `setJumpGaps`，强制关闭主动跳段 |
 | 检测到跳段时自动暂停 | 开启 | 启用 `currentTime` 拦截和前方空洞检测 |
@@ -207,7 +221,7 @@ i.setJumpGaps(!0);   // true
 
 | 统计项 | 含义 |
 | --- | --- |
-| 触发重试 | 收到 `requestRetryed` 事件且 `retryTimes > 0` 的次数 |
+| 触发重试 | 收到有效 `requestRetryed` 事件（距上次有效事件达到重试间隔）且 `retryTimes > 0` 的次数 |
 | 暂停等待 | 因视频/音频缓冲空洞或跳段而进入暂停等待的次数 |
 | 拦截跳段 | `currentTime`/`fastSeek` 拦截跳段的次数 |
 
@@ -256,6 +270,15 @@ window.__biliFix.checkAudioGap()
 // 运行统计
 window.__biliFix.state.stats
 
+// 当前页面生效的重试上限（弹窗「继续重试」会临时提高它，不写入 localStorage）
+window.__biliFix.state.runtimeMaxRetries
+window.__biliFix.effectiveMaxRetries()
+
+// 查看某个分片的发送冷却和有效重试计数（调试重试节奏）
+window.__biliFix.state.retrySendAt
+window.__biliFix.state.retryRecords
+window.__biliFix.retryIdentity('https://x/abc-1-30080.m4s?x=1', 'bytes=0-100')
+
 // 手动增加/重置统计（调试用）
 window.__biliFix.bumpStat('retries')
 window.__biliFix.resetStats()
@@ -290,9 +313,10 @@ window.__biliFix.showRetryDialog(
 7. **全屏检测**：脚本通过 Fullscreen API（含 webkit 前缀）和 B 站播放器容器的全屏类名判断全屏状态。如果 B 站以后改用其他全屏实现，状态条可能不会自动隐藏；此时可用油猴菜单手动隐藏。
 8. **油猴菜单兼容性**：菜单项依赖 `GM_registerMenuCommand`。如果管理器不支持，菜单项不会出现，但仍可通过状态条或 `Alt+B` 打开设置面板。
 9. **统计持久化**：统计按站点保存在 `localStorage`，清除站点数据、换浏览器或使用隐私模式后会清零。
-10. **XHR 重试间隔**：延迟失败回调依赖 hook `XMLHttpRequest`，覆盖 dash.js 当前的主播放路径。如果 B 站以后改用 `fetch` 加载分片，这条路径可能失效。
-11. **音频 SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，需要刷新页面才能捕获音频 SourceBuffer。
-12. **多音轨/直播**：音频监控按最新的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
+10. **XHR 重试间隔**：发送层节流和失败回调延迟都依赖 hook `XMLHttpRequest`。B 站点播分片当前走 `XHRLoader`（`useFetch` 只在低延迟直播时开启），所以有效；如果以后点播也改用 `fetch` 加载分片，这条路径会失效，需要补 `fetch` hook。
+11. **P2P / NC 通道**：B 站播放器在加载了 P2P SDK（`window.bpNC`）时，可能改走 NC 下载器，这条通道不经过 `XMLHttpRequest`，脚本无法在发送层节流；此时只能靠事件层的有效计数抑制状态条和弹窗的误报，实际请求间隔由播放器决定。可在控制台用 `!!window.bpNC` 判断当前页面是否加载了 P2P SDK。
+12. **音频 SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，需要刷新页面才能捕获音频 SourceBuffer。
+13. **多音轨/直播**：音频监控按最新的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
 
 ---
 
@@ -303,6 +327,9 @@ window.__biliFix.showRetryDialog(
 | 定制版 dash.js，`window.dashjs` 全局 | `DashPlayer.createPlayer()` |
 | SegmentBase + Range 拉取 `.m4s` | `SegmentBaseLoader`、`HTTPLoader` |
 | 分片重试 `J(n, r, g)`，每次 `r--` | `HTTPLoader` |
+| 重试间隔不读配置表 | `setFragmentLoaderRetryInterval` 只写 `R[MEDIA_SEGMENT_TYPE]`，`getRetryIntervalForType` 无调用点；`HTTPLoader` 的失败处理里延迟 `d` 是硬编码计算 |
+| 4xx/6xx 与超时立即重试 | 失败处理中 `(i>=400&&i<500||i>=600)&&(d=0,c=0)`；连接超时定时器直接调用失败处理 |
+| 快速失败按 10 ms 级重试 | `Date.now()-eR<50` 且 `!m.index||m.index<=2||performance.now()<1e4` 时 `d=1e3*(u+1)/100` |
 | 预判跳段 | 日志 `Gap has been prdiected,seek from ...` |
 | 不连续跳段 | 日志 `Jumping media gap (discontinuity) at time ...` |
 | 默认开启跳段 | `i.setJumpGaps(!0)` |
