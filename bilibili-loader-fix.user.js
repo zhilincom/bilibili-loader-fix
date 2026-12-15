@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.2.1
+// @version      1.3.0
 // @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，超过 10 次弹窗询问是否继续；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
@@ -79,9 +79,15 @@
     retryDoneAt: new Map(),     // 分片身份 -> 上一次请求完成时刻
     retryRecords: new Map(),    // 分片身份 -> { count, lastEffectiveAt }
     runtimeMaxRetries: config.maxRetries, // 页面内临时上限，不写 localStorage
+    lastUrlExpiredAt: 0,        // 最近一次分片 403/404（链接失效）时刻
+    expiredHintAt: 0,           // 最近一次提示「等待换源」的时刻
+    sourceReloadAt: 0,          // 最近一次触发官方换源的时刻
+    sourceReloadTimer: null,
     audioSb: null,
     audioSbMime: '',
     audioSbReady: false,
+    videoSb: null,
+    videoSbMime: '',
     audioUpdateTimer: null,
     audioGapTimer: null,
     audioGapCandidate: null,
@@ -206,6 +212,18 @@
   function getPlayer() {
     try {
       return pageWindow.player || null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // B 站播放器对外的 window.player 没有直接暴露内部 store，
+  // 但 player.__core() 返回 dash 内核（含 updateSource / isLoadingFragment 等）。
+  function getKernel() {
+    const player = state.player || getPlayer();
+    if (!player || typeof player.__core !== 'function') return null;
+    try {
+      return player.__core() || null;
     } catch (err) {
       return null;
     }
@@ -1022,6 +1040,9 @@
         state.retryDoneAt.delete(st.identity);
         state.retryDialogKeys.delete(st.identity);
         if (st.identity) state.retryRecords.delete(st.identity);
+      } else if (xhr.status === 403 || xhr.status === 404) {
+        // 403/404 通常意味着分片地址已过期（deadline 过了），重试同一个地址不会成功。
+        state.lastUrlExpiredAt = Date.now();
       }
       // 失败时不在回调里设置发送冷却，统一由 readystatechange 记录完成时间，
       // 避免「回调延迟 1 秒 + 发送延迟 1 秒」叠加成 2 秒。
@@ -1041,6 +1062,9 @@
           state.retryDialogKeys.delete(st.identity);
           if (st.identity) state.retryRecords.delete(st.identity);
           return;
+        }
+        if (xhr.status === 403 || xhr.status === 404) {
+          state.lastUrlExpiredAt = Date.now();
         }
         if (st.identity) state.retryDoneAt.set(st.identity, Date.now());
       });
@@ -1220,14 +1244,15 @@
   }
 
   /* =========================================================================
-   * 音频 SourceBuffer 监控
+   * SourceBuffer 监控（音频 + 视频）
    * -------------------------------------------------------------------------
-   * 音频和视频是独立的 SourceBuffer。video.buffered 是并集，音频空洞会被
-   * 视频缓冲掩盖，currentTime 也不会跳变。这里直接检查音频 SourceBuffer，
-   * 并通过 updateend / B 站 gap 事件 / 250ms 轮询三层触发。
+   * 音频和视频是独立的 SourceBuffer，而 video.buffered 是两者并集：
+   * 音频有数据时 video.buffered 看起来正常，会掩盖视频空洞。
+   * 所以这里同时捕获音频和视频 SourceBuffer，分别判断数据是否真的落地。
+   * 音频 gap 通过 updateend / B 站 gap 事件 / 250ms 轮询三层触发。
    * ======================================================================= */
 
-  function hookAudioSourceBuffers() {
+  function hookSourceBuffers() {
     const MS = pageWindow.MediaSource;
     if (!MS || !MS.prototype || MS.prototype.__biliFixSbHooked) return;
     const proto = MS.prototype;
@@ -1238,7 +1263,12 @@
       const sb = originalAdd.apply(this, arguments);
       try {
         const type = String(mime || '');
-        if (/^audio\//i.test(type)) {
+        if (/^video\//i.test(type)) {
+          // 视频可能同时存在主视频和补充帧 SB，保留最新的主视频 SB。
+          state.videoSb = sb;
+          state.videoSbMime = type;
+          log('捕获视频 SourceBuffer', type);
+        } else if (/^audio\//i.test(type)) {
           state.audioSb = sb;
           state.audioSbMime = type;
           state.audioSbReady = false;
@@ -1248,7 +1278,7 @@
           log('捕获音频 SourceBuffer', type);
         }
       } catch (err) {
-        warn('捕获音频 SourceBuffer 失败', err);
+        warn('捕获 SourceBuffer 失败', err);
       }
       return sb;
     };
@@ -1410,7 +1440,9 @@
     if (!(target > current + 1.2)) return false;
 
     // 当前缓冲还有较多余量时，可能是正常 seek 或切换，不拦。
-    const end = getBufferedEnd(video, current);
+    // 用视频 SourceBuffer 量余量：video.buffered 是音视频并集，音频有数据
+    // 时会显得「还有缓冲」，从而漏拦视频跳段。
+    const end = getBufferedEnd(hasBufferedRanges(state.videoSb) ? state.videoSb : video, current);
     if (end - current > 1.5) return false;
 
     // 目标仍在当前缓冲区内，不需要拦。
@@ -1444,6 +1476,8 @@
       media: media || 'video',
       watchFrom: isFiniteNumber(watchFrom) ? watchFrom : video.currentTime,
     };
+    // 每次新的等待都允许重新提示一次「正在等换源」。
+    state.expiredHintAt = 0;
     state.wasPlaying = !video.paused;
     bumpStat('waits');
 
@@ -1459,13 +1493,30 @@
   }
 
   function nudgeReload(video) {
-    const now = Date.now();
-    if (now - state.lastNudgeAt < 1200) return;
-    state.lastNudgeAt = now;
+    // 不能用反复 seek「催」加载：seek 会让 dash.js 重新调度并打断正在下载/
+    // 追加的分片，数据永远进不了 buffer，回退重播时仍是空洞。
+    // 这里改成：只在确认播放器确实没有在加载时才兜底触发一次，且间隔 ≥ 5 秒。
     if (state.nudgeTimer) clearTimeout(state.nudgeTimer);
     state.nudgeTimer = setTimeout(() => {
       state.nudgeTimer = null;
       if (!state.pendingGap || !video || !video.isConnected) return;
+      const kernel = getKernel();
+      // 拿不到内核时无法判断是否正在下载，宁可不动，避免打断 append。
+      if (!kernel || typeof kernel.isLoadingFragment !== 'function') {
+        log('无法确认加载状态，保持等待');
+        return;
+      }
+      try {
+        if (kernel.isLoadingFragment('video') || kernel.isLoadingFragment('audio')) {
+          log('播放器仍在加载分片，保持等待，不打断');
+          return;
+        }
+      } catch (err) {
+        return;
+      }
+      const now = Date.now();
+      if (now - state.lastNudgeAt < 5000) return;
+      state.lastNudgeAt = now;
       const target = Math.max(0, video.currentTime - 0.15);
       try {
         if (state.core && typeof state.core.seek === 'function') {
@@ -1476,11 +1527,11 @@
           state.allowSeekOnce = true;
           video.currentTime = target;
         }
-        log('已重新触发当前片段加载', target);
+        log('兜底触发当前片段加载', target);
       } catch (err) {
         warn('重新触发加载失败', err);
       }
-    }, 300);
+    }, 900);
   }
 
   function retryCurrentFragment() {
@@ -1501,6 +1552,79 @@
     }
   }
 
+  // 按 B 站自己的换源逻辑恢复：player.reloadAccess() 内部是
+  // userStore.reloadAccess → mpdStore.reloadPlayUrl(Reload_Access)，
+  // 会重新请求播放地址（拿到新 CDN 链接）。换源会重建内核并清空 buffer，
+  // 所以换完必须回到原位置再播，数据才会重新按正常路径进 buffer。
+  function triggerSourceReload(reason, force) {
+    const player = getPlayer();
+    if (!player || typeof player.reloadAccess !== 'function') return false;
+    const now = Date.now();
+    // 换源代价大（重建内核），至少间隔 30 秒，避免反复触发。
+    if (!force && now - state.sourceReloadAt < 30000) return false;
+    const video = getVideo();
+    if (!video) return false;
+    state.sourceReloadAt = now;
+    const resumeAt = video.currentTime;
+    const wasPlaying = !video.paused;
+    // 换源与回位期间不要拦 seek，否则会把播放器自己的动作当成跳段。
+    state.userSeekUntil = now + 25000;
+    try {
+      video.pause();
+    } catch (err) {
+      /* ignore */
+    }
+    state.pendingGap = null;
+    stopWatchdog();
+    showStatus((reason || '分片地址可能已失效') + '，正在换源重新加载…', 'warn', 0);
+    log('触发官方换源，恢复位置', resumeAt);
+
+    const finish = () => {
+      state.sourceReloadTimer = null;
+      const v = getVideo();
+      if (!v) return;
+      state.allowSeekOnce = true;
+      try {
+        v.currentTime = resumeAt;
+      } catch (err) {
+        state.allowSeekOnce = false;
+      }
+      setTimeout(() => {
+        state.allowSeekOnce = false;
+      }, 1500);
+      if (wasPlaying) v.play().catch(() => {});
+      showStatus('已换源，从 ' + fmtTime(resumeAt) + ' 继续播放', 'ok', 4000);
+      // 换源后原位置如果还要等数据，继续按等待流程守着，避免无声卡住。
+      if (wasPlaying) {
+        state.pendingGap = {
+          from: resumeAt,
+          to: null,
+          at: Date.now(),
+          reason: '换源后等待当前位置加载',
+          media: 'video',
+          watchFrom: resumeAt,
+        };
+        state.wasPlaying = true;
+        startWatchdog(v);
+      }
+    };
+
+    Promise.resolve()
+      .then(() => player.reloadAccess())
+      .then(() => {
+        // reloadAccess 成功时新内核刚建好，等它稳定再 seek 回去。
+        if (state.sourceReloadTimer) clearTimeout(state.sourceReloadTimer);
+        state.sourceReloadTimer = setTimeout(finish, 2500);
+      })
+      .catch((err) => {
+        warn('换源失败', err);
+        state.userSeekUntil = 0;
+        state.sourceReloadAt = 0;
+        showStatus('换源失败，保持暂停等待', 'error', 5000);
+      });
+    return true;
+  }
+
   function startWatchdog(video) {
     stopWatchdog();
     const startedAt = Date.now();
@@ -1516,10 +1640,7 @@
       }
       const gap = state.pendingGap;
       const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
-      // 音频 gap 必须检查音频 SourceBuffer；video.buffered 是音视频并集，
-      // 会掩盖音频空洞，导致误判为已恢复。
-      const buffer = gap.media === 'audio' ? state.audioSb : currentVideo;
-      if (isBuffered(buffer, watchFrom + 0.4, 0.5)) {
+      if (isGapRangeReady(currentVideo, watchFrom)) {
         stopWatchdog();
         state.pendingGap = null;
         showStatus('片段已加载，继续播放', 'ok', 3000);
@@ -1527,6 +1648,14 @@
           currentVideo.play().catch(() => {});
         }
         return;
+      }
+      // 分片返回 403/404 说明地址已失效。官方的软恢复（recoveryAtom.resume）
+      // 会立刻 prefetchPlayUrl 换新地址，再用 updateSource 轻量换源并保留缓冲；
+      // 这里不主动调 reloadAccess（它会重建内核、把进度归零），只提示正在等换源。
+      const expiredRecently = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 8000;
+      if (expiredRecently && Date.now() - startedAt > 4000 && !state.expiredHintAt) {
+        state.expiredHintAt = Date.now();
+        showStatus('分片地址已失效，等待播放器自动换源…', 'warn', 5000);
       }
       if (Date.now() - startedAt > config.waitTimeout * 1000) {
         stopWatchdog();
@@ -1546,8 +1675,33 @@
     const gap = state.pendingGap;
     if (!gap) return false;
     const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
-    const buffer = gap.media === 'audio' ? state.audioSb : video;
-    return isBuffered(buffer, watchFrom + 0.4, 0.5);
+    return isGapRangeReady(video, watchFrom);
+  }
+
+  function hasBufferedRanges(sb) {
+    try {
+      return !!(sb && sb.buffered && sb.buffered.length > 0);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // 恢复判断必须同时看视频和音频的数据，否则会出现「音频好了、视频没数据」，
+  // 这时 play() 会让浏览器直接跳过没有画面的那一段。
+  // 注意 video.buffered 是音视频并集：音频有数据就会让它看起来有缓冲，
+  // 掩盖视频空洞。所以视频优先用视频 SourceBuffer 判断。
+  function isGapRangeReady(video, watchFrom) {
+    if (!video) return false;
+    const at = watchFrom + 0.4;
+    if (hasBufferedRanges(state.videoSb)) {
+      if (!isBuffered(state.videoSb, at, 0.5)) return false;
+    } else if (!isBuffered(video, at, 0.5)) {
+      return false;
+    }
+    if (state.audioSbReady && hasBufferedRanges(state.audioSb)) {
+      if (!isBuffered(state.audioSb, at, 0.5)) return false;
+    }
+    return true;
   }
 
   function resetGapState() {
@@ -1560,7 +1714,11 @@
   function skipGap(video) {
     if (!video) return;
     const gap = state.pendingGap;
-    const source = gap && gap.media === 'audio' && state.audioSb ? state.audioSb : video;
+    // 视频 gap 用视频 SourceBuffer 找下一个有数据的位置：
+    // video.buffered 是音视频并集，按并集跳过会落回一个只有音频的区域。
+    let source = video;
+    if (gap && gap.media === 'audio' && state.audioSb) source = state.audioSb;
+    else if (hasBufferedRanges(state.videoSb)) source = state.videoSb;
     const current = video.currentTime;
     const end = getBufferedEnd(source, current);
     const duration = isFinite(video.duration) && video.duration > 0 ? video.duration : current + 10;
@@ -1592,10 +1750,13 @@
     state.lastGapCheck = now;
     if (video.readyState < 2 || !video.buffered || video.buffered.length === 0) return;
 
+    // 前方空洞按视频 SourceBuffer 判断：video.buffered 是音视频并集，
+    // 音频还在而视频断了时会看不出来，导致没暂停就跳过画面。
+    const source = hasBufferedRanges(state.videoSb) ? state.videoSb : video;
     const current = video.currentTime;
-    const end = getBufferedEnd(video, current);
+    const end = getBufferedEnd(source, current);
     if (end - current > 0.8) return;
-    const next = getNextBufferedStart(video, end);
+    const next = getNextBufferedStart(source, end);
     if (next == null || next - end < 0.3) return;
 
     log('检测到前方缓冲空洞', { current, end, next });
@@ -1685,7 +1846,7 @@
     enqueueDialog({
       title: '片段加载持续失败',
       message: mediaType + '片段已连续重试 ' + times + ' 次仍未成功。' + range +
-        '\n\n继续重试会临时提高当前页面的重试上限（不会保存，刷新后恢复原值），并重新请求当前片段；跳过则会放弃缺失片段，声音和画面可能出现不连续。',
+        '\n\n继续重试会临时提高当前页面的重试上限（不会保存，刷新后恢复原值），并重新请求当前片段；如果地址已失效，会改为换源重新加载。跳过则会放弃缺失片段，声音和画面可能出现不连续。',
       buttons: [
         { text: '继续重试', value: 'retry', primary: true },
         { text: '跳过这一段', value: 'skip' },
@@ -1697,8 +1858,14 @@
         // 只提高页面内运行时上限，不写 localStorage；刷新后从持久化配置恢复。
         state.runtimeMaxRetries = clamp(state.runtimeMaxRetries + 10, 1, 100);
         applyCoreSettings();
-        retryCurrentFragment();
-        showStatus('本次播放的重试上限已提高到 ' + state.runtimeMaxRetries + ' 次（刷新后恢复）', 'ok', 4000);
+        // 地址已失效时重试同一个 URL 不会成功，直接走官方换源。
+        const expired = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 30000;
+        if (expired && triggerSourceReload('分片地址已失效', true)) {
+          showStatus('地址已失效，正在换源重新加载', 'warn', 5000);
+        } else {
+          retryCurrentFragment();
+          showStatus('本次播放的重试上限已提高到 ' + state.runtimeMaxRetries + ' 次（刷新后恢复）', 'ok', 4000);
+        }
       } else if (choice === 'skip') {
         skipGap(getVideo());
       } else {
@@ -1708,11 +1875,15 @@
   }
 
   function showWaitTimeoutDialog(video) {
+    const expired = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 30000;
     enqueueDialog({
       title: '片段加载超时',
-      message: '已等待 ' + config.waitTimeout + ' 秒，缺失片段仍未加载成功。\n你可以继续等待，或跳过这一段。',
+      message: '已等待 ' + config.waitTimeout + ' 秒，缺失片段仍未加载成功。' +
+        (expired ? '\n\n分片地址返回了 403/404，可能已经过期。换源重载会重新获取播放地址，从当前位置继续。' : '') +
+        '\n你可以继续等待，或跳过这一段。',
       buttons: [
         { text: '继续等待', value: 'wait', primary: true },
+        { text: '换源重载', value: 'resync' },
         { text: '跳过这一段', value: 'skip' },
         { text: '刷新页面', value: 'reload' },
       ],
@@ -1721,6 +1892,10 @@
         nudgeReload(video);
         startWatchdog(video);
         showStatus('继续等待片段加载…', 'warn', 3000);
+      } else if (choice === 'resync') {
+        if (!triggerSourceReload('手动换源', true)) {
+          showStatus('当前播放器不支持换源，请刷新页面', 'error', 5000);
+        }
       } else if (choice === 'skip') {
         skipGap(video);
       } else if (choice === 'reload') {
@@ -1794,8 +1969,9 @@
       if (!video.isConnected || video.paused || state.pendingGap) return;
       // 用户主动 seek 到未缓冲位置时，浏览器本来就会等待，不要重复打断。
       if (Date.now() < state.userSeekUntil) return;
-      if (video.readyState >= 2 && video.buffered.length > 0 &&
-          !isBuffered(video, video.currentTime + 0.2, 0.5)) {
+      // 视频没数据但音频有，video.buffered 仍会显示有缓冲；
+      // 这里用双缓冲判断，避免播放器直接跳过没画面的那一段。
+      if (video.readyState >= 2 && !isGapRangeReady(video, video.currentTime - 0.2)) {
         pauseForGap(video, '当前片段未加载，已暂停等待', null);
       }
     }, 350);
@@ -1930,6 +2106,10 @@
 
   function cleanup() {
     stopWatchdog();
+    if (state.sourceReloadTimer) {
+      clearTimeout(state.sourceReloadTimer);
+      state.sourceReloadTimer = null;
+    }
     if (state.nudgeTimer) {
       clearTimeout(state.nudgeTimer);
       state.nudgeTimer = null;
@@ -1968,7 +2148,7 @@
     registerMenuCommands();
     state.player = getPlayer();
     hookXhrRetry();
-    hookAudioSourceBuffers();
+    hookSourceBuffers();
     hookDashjs();
     hookCurrentTime();
 
@@ -2001,6 +2181,8 @@
       showWaitTimeoutDialog,
       skipGap: () => skipGap(getVideo()),
       retryCurrentFragment,
+      triggerSourceReload,
+      getKernel,
       applyCoreSettings,
       effectiveMaxRetries,
       holdRetrySend,
@@ -2016,7 +2198,7 @@
       updateStatsUI,
       defaultStatusText,
       checkAudioGap,
-      hookAudioSourceBuffers,
+      hookSourceBuffers,
     };
   }
 

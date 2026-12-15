@@ -135,7 +135,7 @@ i.setJumpGaps(!0);   // true
 - 监听 `requestRetryed`：
   - 状态条显示「片段加载失败，正在重试 n/上限」
   - 当有效次数达到上限时弹窗：
-    - **继续重试**：临时把当前页面的上限 +10（**不写入 localStorage**，刷新后恢复），并重新请求当前片段
+    - **继续重试**：临时把当前页面的上限 +10（**不写入 localStorage**，刷新后恢复）。如果检测到分片返回 403/404（地址已失效），改为触发一次官方换源
     - **跳过这一段**：seek 到下一个已缓冲区间
     - **暂停等待**：暂停在当前时间，等待加载
 
@@ -161,7 +161,7 @@ i.setJumpGaps(!0);   // true
 
 脚本会：
 
-- Hook `MediaSource.prototype.addSourceBuffer`，按 `mimeType` 捕获音频 SourceBuffer。
+- Hook `MediaSource.prototype.addSourceBuffer`，按 `mimeType` 同时捕获音频和视频 SourceBuffer。
 - 音频 `updateend` 后检查音频缓冲，250 ms 轮询兜底。
 - 监听 B 站的 `splitGapAfterAppendChunk`（音频 gap，静音填充之前）和 `paddingFramesSuccess`（音频 gap 已被静音填充）。
 - 当当前播放时间不在音频缓冲区内，或前方音频区间剩余不足 1.2 秒且存在大于 0.15 秒的空洞时，暂停等待。
@@ -172,12 +172,25 @@ i.setJumpGaps(!0);   // true
 
 暂停后会：
 
-- 每 500 ms 检查缺失区间是否已经补上；视频 gap 检查 `video.buffered`，音频 gap 检查音频 SourceBuffer
-- 补上后自动恢复播放（如果暂停前正在播放）
+- **不再用反复 seek 来“催”加载**。`seek` 会让 dash.js 重新调度并打断正在下载/追加的分片，数据进不了 buffer；之后回退重播时同一位置仍是空洞，于是又触发等待。脚本只在确认播放器确实没有在加载（`isLoadingFragment()` 为假）时才兜底触发一次，且间隔至少 5 秒。
+- 每 500 ms 检查缺失区间是否已经补上：**视频和音频都要覆盖**才算恢复。视频优先看视频 SourceBuffer（`video.buffered` 是音视频并集，音频有数据会让它看起来有缓冲）。
+- 补上后自动恢复播放（如果暂停前正在播放）。
 - 超过 15 秒仍未加载成功，弹窗询问：
   - **继续等待**
+  - **换源重载**（调用 B 站自己的 `player.reloadAccess()` 重新请求播放地址，再回到原位置继续）
   - **跳过这一段**
   - **刷新页面**
+
+### 重试失败时为什么不自己换源
+
+B 站播放器自带的恢复分两级：
+
+- **软恢复 `recoveryAtom.resume`**：分片错误、或缓冲见底且没有在拉分片时立即触发。它会马上 `prefetchPlayUrl()` 拿新地址，再用 `kernelStore.tryUpdateSource` → `dashKernel.updateSource(url)` 轻量换源。`updateSource` 只换 manifest 地址，**不清 buffer、不动播放时间轴**。
+- **硬恢复 `infiniteRetry`**：软恢复失败后，间隔 9 秒（页面隐藏时 15 秒）+ 1 秒 × 次数，重新 `fetchPlayUrl`，最多 4 次，用尽后报错。
+
+所以官方自己就会换源，而且走的是保留缓冲的那条路径。脚本如果在旁边反复 seek，反而会让 buffer 见底、触发 `PLAYER_PLAYBACK_LAG`，把播放器推进「重建内核」的路径，视频就表现为直接跳过一段。
+
+脚本因此只做两件事：**不打断**（去掉 seek 催加载），**不抢跑**（不自动调用会重置进度的 `reloadAccess`）。只有用户手动点「换源重载」时才调用它，并自动 seek 回原位置。
 
 ### 附加能力：全屏隐藏、统计和油猴菜单
 
@@ -300,13 +313,15 @@ window.__biliFix.showRetryDialog(
 
 如果状态条出现但 `state.core` 为空，说明脚本注入晚于播放器创建。刷新页面通常可以解决；如果仍然为空，说明 B 站播放器版本变化，`window.dashjs` 或 `MediaPlayer` 的结构已改变，需要更新脚本中的接管逻辑。此时 `currentTime` 拦截仍会作为兜底生效，但重试次数和 `jumpGaps` 无法修改。
 
+`getKernel()` 走的是另一条路：`window.player.__core()` 返回的 dash 内核。它和 `state.core` 一般是同一个实例；即使没能接管 `dashjs`，也可以用它读 `isLoadingFragment()`、判断播放器是否真的在下载，从而避免无效 seek。
+
 ---
 
 ## 六、已知限制
 
 1. **播放器改版风险**：脚本依赖 dash.js 的 `setJumpGaps`、`setFragmentLoaderRetryAttempts` 和 `requestRetryed` 事件。B 站更新播放器后，这些内部接口可能改名或移除。
 2. **不是网络修复**：脚本只改变播放器的行为，不能修复 CDN 故障、DNS 污染或本地网络问题。
-3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功；脚本会通过重新 seek 让播放器尝试重新取流，但不保证一定恢复。
+3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功。脚本会把状态条提示改成「等待播放器自动换源」，交给 B 站自己的软恢复 `recoveryAtom.resume` 处理（它会立刻重新请求 playurl 并保留缓冲）。如果播放器一直没恢复，可以在超时弹窗里点「换源重载」手动触发，代价是进度会重建一次。
 4. **长时间等待**：关闭 `jumpGaps` 后，如果缺失片段永远加载不上，视频会停在空洞前等待，直到超时弹窗。你可以选择“跳过这一段”继续观看。
 5. **直播/互动视频/DRM**：这些场景可能使用不同的播放路径，脚本未做针对性适配。
 6. **多个视频元素**：脚本只守护页面上被识别为主播放器的第一个 `video`；广告、预览等次要视频不会被拦截。
@@ -315,8 +330,9 @@ window.__biliFix.showRetryDialog(
 9. **统计持久化**：统计按站点保存在 `localStorage`，清除站点数据、换浏览器或使用隐私模式后会清零。
 10. **XHR 重试间隔**：发送层节流和失败回调延迟都依赖 hook `XMLHttpRequest`。B 站点播分片当前走 `XHRLoader`（`useFetch` 只在低延迟直播时开启），所以有效；如果以后点播也改用 `fetch` 加载分片，这条路径会失效，需要补 `fetch` hook。
 11. **P2P / NC 通道**：B 站播放器在加载了 P2P SDK（`window.bpNC`）时，可能改走 NC 下载器，这条通道不经过 `XMLHttpRequest`，脚本无法在发送层节流；此时只能靠事件层的有效计数抑制状态条和弹窗的误报，实际请求间隔由播放器决定。可在控制台用 `!!window.bpNC` 判断当前页面是否加载了 P2P SDK。
-12. **音频 SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，需要刷新页面才能捕获音频 SourceBuffer。
+12. **SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，两个 SourceBuffer 都抓不到，此时恢复判断退回 `video.buffered`（并集），可能漏判视频空洞；刷新页面即可恢复精确判断。
 13. **多音轨/直播**：音频监控按最新的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
+14. **主动换源能力有限**：`window.player` 只暴露 `reloadAccess()`，没有直接暴露内部 `rootStore`。`reloadAccess` 会重建内核、把进度归零，所以脚本不自动调用它；真正「保留缓冲」的 `recoveryAtom.resume` 和 `kernelStore.tryUpdateSource` 需要 `rootStore`，属于播放器内部链路，脚本不越界调用。
 
 ---
 
@@ -327,6 +343,13 @@ window.__biliFix.showRetryDialog(
 | 定制版 dash.js，`window.dashjs` 全局 | `DashPlayer.createPlayer()` |
 | SegmentBase + Range 拉取 `.m4s` | `SegmentBaseLoader`、`HTTPLoader` |
 | 分片重试 `J(n, r, g)`，每次 `r--` | `HTTPLoader` |
+| 官方软恢复（保缓冲） | `recoveryAtom.resume` → `mpdStore.prefetchPlayUrl()` → `kernelStore.tryUpdateSource` → `dashKernel.updateSource(url)` |
+| 官方硬恢复（重建内核） | `recoveryAtom.infiniteRetry`，间隔 `9000/15000 + 1000×(irc+1)` ms，上限 4 次 |
+| `updateSource` 不清 buffer | `updateSource:function(n){...eo.video={},eo.audio={},E=n,V.load(E,Q)}`，无 `removeBuffer` |
+| `switchSource` 清零状态 | `ea.min=0,ea.video=0,ea.audio=0,...F.setCachedDurationOffset(...,0),F.setAppendingSourceState(!1)` |
+| 内核 seek 在追加中会失败 | `else if(i.state.appendingSourceState)u({msg:"Call seek function error while appending source,..."})` |
+| 卡死判定 | `PLAYER_PLAYBACK_LAG`：`bufferLength < .01 && !isLoadingFragment()` 时上报 `DASH_MEDIA_LAG` |
+| 换源入口 | `window.player.reloadAccess()` → `mpdStore.reloadPlayUrl(Reload_Access)`（会重建内核、进度归零） |
 | 重试间隔不读配置表 | `setFragmentLoaderRetryInterval` 只写 `R[MEDIA_SEGMENT_TYPE]`，`getRetryIntervalForType` 无调用点；`HTTPLoader` 的失败处理里延迟 `d` 是硬编码计算 |
 | 4xx/6xx 与超时立即重试 | 失败处理中 `(i>=400&&i<500||i>=600)&&(d=0,c=0)`；连接超时定时器直接调用失败处理 |
 | 快速失败按 10 ms 级重试 | `Date.now()-eR<50` 且 `!m.index||m.index<=2||performance.now()<1e4` 时 `d=1e3*(u+1)/100` |
