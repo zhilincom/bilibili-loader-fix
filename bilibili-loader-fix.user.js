@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.3.0
-// @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，超过 10 次弹窗询问是否继续；支持全屏自动隐藏、运行统计和油猴菜单控制。
+// @version      1.4.2
+// @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -36,7 +36,7 @@
    *   1. 接管 pageWindow.dashjs.MediaPlayer 创建的实例，强制关闭 jumpGaps，
    *      从源头阻止“预判跳段”。
    *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
-   *      达到上限后弹窗询问是否继续重试。
+   *      第一次重试也失败后自动换源；换源后的重试再次达到上限才弹窗询问。
    *   3. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
    *      试图跳过未加载区间，就暂停并等待，而不是让它跳过去。
    * ======================================================================= */
@@ -44,6 +44,13 @@
   const STORAGE_KEY = 'bili_loader_fix_config_v1';
   const STATS_KEY = 'bili_loader_fix_stats_v1';
   const LOG_PREFIX = '[BiliFix]';
+  const SCRIPT_VERSION = '1.4.2';
+  const DIAG_INDEX_KEY = 'bili_loader_fix_diag_index_v1';
+  const DIAG_SESSION_PREFIX = 'bili_loader_fix_diag_s_';
+  const DIAG_SCHEMA = 1;
+  const DIAG_MAX_EVENTS = 2500;    // 单个会话保留的事件数，超出时优先丢最早的高频采样
+  const DIAG_MAX_SESSIONS = 3;     // localStorage 保留最近几次页面会话，刷新后可对比
+  const DIAG_SAMPLE_INTERVAL = 5000; // 定期健康采样间隔（毫秒）
 
   const DEFAULTS = Object.freeze({
     maxRetries: 10,          // 分片最大重试次数
@@ -53,6 +60,7 @@
     waitTimeout: 15,         // 等待加载超时（秒）
     showStatus: true,        // 显示右下角状态条
     debug: false,            // 控制台调试日志
+    diagnostics: true,       // 记录诊断埋点（用于排查长时间暂停后重读异常）
   });
 
   const config = loadConfig();
@@ -71,6 +79,7 @@
     retryDialogKeys: new Set(),
     dialogQueue: [],
     dialogActive: false,
+    dialogCurrent: null,
     statusTimer: null,
     lastGapCheck: 0,
     lastStatus: '',
@@ -78,11 +87,17 @@
     retrySendAt: new Map(),
     retryDoneAt: new Map(),     // 分片身份 -> 上一次请求完成时刻
     retryRecords: new Map(),    // 分片身份 -> { count, lastEffectiveAt }
-    runtimeMaxRetries: config.maxRetries, // 页面内临时上限，不写 localStorage
+    msUrls: new Map(),          // blob URL -> MediaSource，用来区分主视频和预览/预加载的 SourceBuffer
+    msBuffers: new WeakMap(),   // MediaSource -> { video: SourceBuffer, audio: SourceBuffer }
+    msIds: new WeakMap(),       // MediaSource -> 诊断编号
+    msSeq: 0,
+    runtimeMaxRetries: config.maxRetries, // 页面内弹窗阈值，不写 localStorage，也不改播放器内核上限
     lastUrlExpiredAt: 0,        // 最近一次分片 403/404（链接失效）时刻
     expiredHintAt: 0,           // 最近一次提示「等待换源」的时刻
     sourceReloadAt: 0,          // 最近一次触发官方换源的时刻
     sourceReloadTimer: null,
+    sourceReloadBusy: false,    // 换源进行中：旧内核的重试事件不计入换源后的次数
+    diagTimer: null,
     audioSb: null,
     audioSbMime: '',
     audioSbReady: false,
@@ -277,6 +292,608 @@
   }
 
   /* =========================================================================
+   * 诊断埋点（diagnostics）
+   * -------------------------------------------------------------------------
+   * 目标是还原「长时间暂停后重新播放为什么一直重试到超限」：
+   *   - 每个分片 XHR 的发送/回调/结果/abort 调用栈都单独记录；
+   *   - dash 内核事件、SourceBuffer append、缓冲区间、视频事件全部进同一时间线；
+   *   - 周期性健康快照，保证即使没有事件也能看到状态变化；
+   *   - 按页面会话分别写 localStorage（刷新后旧会话仍保留），可导出 JSON；
+   * 所有埋点都在 try/catch 内，失败绝不影响播放和恢复逻辑本身。
+   * URL 只保留 host、文件名和少量过期时间参数，不写完整 query。
+   * ======================================================================= */
+
+  const diagState = {
+    enabled: config.diagnostics !== false,
+    sessionId: '',
+    startedAt: Date.now(),
+    perfStart: (pageWindow.performance && typeof pageWindow.performance.now === 'function')
+      ? pageWindow.performance.now() : 0,
+    seq: 0,
+    requestSeq: 0,
+    events: [],
+    dirty: false,
+    flushTimer: null,
+    quotaWarned: false,
+    throttle: Object.create(null),
+  };
+
+  function diagNewSessionId() {
+    return String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7);
+  }
+  diagState.sessionId = diagNewSessionId();
+
+  function diagNow() {
+    const perf = pageWindow.performance;
+    if (perf && typeof perf.now === 'function') {
+      const value = perf.now() - diagState.perfStart;
+      return isFinite(value) && value >= 0 ? value : 0;
+    }
+    return Date.now() - diagState.startedAt;
+  }
+
+  function diagRound(n) {
+    return typeof n === 'number' && isFinite(n) ? Math.round(n * 100) / 100 : null;
+  }
+
+  function diagText(value, max) {
+    const text = String(value == null ? '' : value);
+    const limit = max || 300;
+    return text.length > limit ? text.slice(0, limit) + '…' : text;
+  }
+
+  function diagVis() {
+    try {
+      return pageDocument.visibilityState || (pageDocument.hidden ? 'hidden' : 'visible');
+    } catch (err) {
+      return 'unknown';
+    }
+  }
+
+  function diagPagePath() {
+    try {
+      const u = new URL(pageWindow.location.href);
+      return u.origin + u.pathname;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  // 分片 URL 脱敏：只保留 host、文件名、字节范围相关的少量时间参数。
+  function diagUrl(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return '';
+    try {
+      const u = new URL(text, pageWindow.location.href);
+      const name = u.pathname.split('/').pop() || u.pathname;
+      let out = u.host + '/' + name;
+      const keys = ['deadline', 'expires', 'txTime', 'wsTime', 'um_deadline'];
+      for (let i = 0; i < keys.length; i++) {
+        const value = u.searchParams.get(keys[i]);
+        if (value) out += '?' + keys[i] + '=' + diagText(value, 40);
+      }
+      return out;
+    } catch (err) {
+      return diagText(text, 160);
+    }
+  }
+
+  function diagRanges(source, max) {
+    const ranges = [];
+    try {
+      const buffered = source && source.buffered;
+      if (!buffered) return ranges;
+      const limit = Math.min(buffered.length, max || 6);
+      for (let i = 0; i < limit; i++) {
+        ranges.push([+buffered.start(i).toFixed(2), +buffered.end(i).toFixed(2)]);
+      }
+      if (buffered.length > limit) ranges.push('+' + (buffered.length - limit));
+    } catch (err) {
+      /* ignore */
+    }
+    return ranges;
+  }
+
+  function diagCtx() {
+    const ctx = {};
+    try {
+      const video = getVideo();
+      if (video) {
+        ctx.ct = diagRound(video.currentTime);
+        ctx.rs = video.readyState;
+        ctx.paused = video.paused;
+      }
+      const vis = diagVis();
+      if (vis !== 'visible') ctx.vis = vis;
+    } catch (err) {
+      /* ignore */
+    }
+    return ctx;
+  }
+
+  function diagSanitize(data) {
+    const out = {};
+    const keys = Object.keys(data);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const value = data[key];
+      if (value === undefined || typeof value === 'function') continue;
+      if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+        out[key] = typeof value === 'number' && !isFinite(value) ? null : value;
+      } else if (typeof value === 'string') {
+        out[key] = diagText(value, 300);
+      } else {
+        try {
+          const text = JSON.stringify(value);
+          out[key] = text && text.length > 1500 ? diagText(text, 1500) : JSON.parse(text);
+        } catch (err) {
+          out[key] = '[unserializable]';
+        }
+      }
+    }
+    return out;
+  }
+
+  function diagThrottle(key, ms) {
+    const now = Date.now();
+    const last = diagState.throttle[key] || 0;
+    if (last && now - last < ms) return false;
+    diagState.throttle[key] = now;
+    return true;
+  }
+
+  // high 标记的事件是高频采样（timeupdate/健康快照等），超过容量时优先删它们，
+  // 避免重试风暴或长时间播放把「暂停前」「弹窗前」的关键事件挤出缓冲区。
+  function diag(cat, ev, data, high) {
+    if (!diagState.enabled) return;
+    try {
+      const entry = { q: ++diagState.seq, t: Math.round(diagNow()), c: cat, e: ev };
+      if (data) entry.d = diagSanitize(Object.assign(diagCtx(), data));
+      if (high) entry.h = 1;
+      diagState.events.push(entry);
+      if (diagState.events.length > DIAG_MAX_EVENTS) {
+        let drop = 0;
+        for (let i = 0; i < diagState.events.length; i++) {
+          if (diagState.events[i].h) { drop = i; break; }
+        }
+        diagState.events.splice(drop, 1);
+      }
+      diagState.dirty = true;
+      if (!diagState.flushTimer) {
+        diagState.flushTimer = setTimeout(function () {
+          diagState.flushTimer = null;
+          diagFlush();
+        }, 2000);
+      }
+    } catch (err) {
+      /* 埋点失败不影响主流程 */
+    }
+  }
+
+  function diagKernelInfo() {
+    const kernel = getKernel();
+    if (!kernel) return null;
+    const info = {};
+    try {
+      if (typeof kernel.getBufferLength === 'function') {
+        info.bufV = diagRound(kernel.getBufferLength('video'));
+        info.bufA = diagRound(kernel.getBufferLength('audio'));
+      }
+      if (typeof kernel.isLoadingFragment === 'function') {
+        info.loadV = !!kernel.isLoadingFragment('video');
+        info.loadA = !!kernel.isLoadingFragment('audio');
+      }
+      if (typeof kernel.getCurrentPlayURLFor === 'function') {
+        info.urlV = diagUrl(kernel.getCurrentPlayURLFor('video'));
+        info.urlA = diagUrl(kernel.getCurrentPlayURLFor('audio'));
+      }
+      if (kernel.state) {
+        info.appending = !!kernel.state.appendingSourceState;
+        info.fakeSw = !!kernel.state.fakeSwitching;
+        info.updating = !!kernel.state.srcUpdating;
+      }
+    } catch (err) {
+      /* ignore */
+    }
+    return info;
+  }
+
+  function isMediaSourceLike(obj) {
+    return !!(obj && typeof obj.addSourceBuffer === 'function');
+  }
+
+  // B 站播放器通过 URL.createObjectURL(MediaSource) 生成 blob 地址，再赋给 video.src。
+  // 记录这层映射，才能在页面同时存在多个 MediaSource（主播放器、预览/预加载等）时
+  // 找到当前 video 真正使用的 SourceBuffer。不能按“最后创建”判断：日志里的 sb5
+  // 就是另一个视频流的 SourceBuffer，按最后创建覆盖后，等待判断一直看错缓冲。
+  function hookMediaSourceUrls() {
+    const URL_ = pageWindow.URL;
+    if (!URL_ || typeof URL_.createObjectURL !== 'function') return;
+    const originalCreate = URL_.createObjectURL;
+    if (originalCreate.__biliFixMsUrlHooked) return;
+    const wrappedCreate = function (obj) {
+      const url = originalCreate.apply(this, arguments);
+      try {
+        if (isMediaSourceLike(obj)) state.msUrls.set(String(url), obj);
+      } catch (err) {}
+      return url;
+    };
+    wrappedCreate.__biliFixMsUrlHooked = true;
+    try {
+      URL_.createObjectURL = wrappedCreate;
+    } catch (err) {}
+  }
+
+  function mediaSourceId(ms) {
+    if (!ms || typeof ms !== 'object') return '';
+    let id = state.msIds.get(ms);
+    if (!id) {
+      id = 'ms' + (++state.msSeq);
+      state.msIds.set(ms, id);
+    }
+    return id;
+  }
+
+  // 按当前 video 的 src/srcObject 解析它所属的 MediaSource。
+  // 注意 URL.revokeObjectURL 后 video.src 仍可能是同一个 blob 字符串，所以映射不主动删除。
+  function videoMediaSource(video) {
+    if (!video) return null;
+    try {
+      if (isMediaSourceLike(video.srcObject)) return video.srcObject;
+    } catch (err) {}
+    try {
+      const candidates = [video.currentSrc, video.src];
+      if (typeof video.getAttribute === 'function') candidates.push(video.getAttribute('src'));
+      for (const raw of candidates) {
+        if (!raw) continue;
+        const key = String(raw);
+        if (state.msUrls.has(key)) return state.msUrls.get(key);
+        try {
+          const abs = new pageWindow.URL(key, pageDocument.baseURI).href;
+          if (state.msUrls.has(abs)) return state.msUrls.get(abs);
+        } catch (err) {}
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // 只返回当前 video 的 MediaSource 里的 SourceBuffer。能确认归属时，
+  // 即使当前 video 的 MediaSource 暂时没有某类 SourceBuffer，也绝不借用其它
+  // MediaSource 的缓冲；只有完全解析不到归属时才退回旧的“最新捕获”值。
+  function getActiveSourceBuffer(kind, video) {
+    const v = video || state.video || getVideo();
+    const ms = videoMediaSource(v);
+    if (ms) {
+      const buffers = state.msBuffers.get(ms);
+      return buffers && buffers[kind] ? buffers[kind] : null;
+    }
+    return kind === 'video' ? state.videoSb : state.audioSb;
+  }
+
+  function diagSnapshot() {
+    const out = { vis: diagVis() };
+    const video = getVideo();
+    if (video) {
+      out.v = {
+        ct: diagRound(video.currentTime),
+        paused: video.paused,
+        rs: video.readyState,
+        ns: video.networkState,
+        seeking: video.seeking,
+        ended: video.ended,
+        dur: diagRound(video.duration),
+        rate: video.playbackRate,
+        buf: diagRanges(video, 4),
+      };
+    }
+    out.vsb = diagRanges(getActiveSourceBuffer('video', video), 4);
+    out.asb = diagRanges(getActiveSourceBuffer('audio', video), 4);
+    const info = diagKernelInfo();
+    if (info) out.k = info;
+    if (state.pendingGap) {
+      const gap = state.pendingGap;
+      out.gap = {
+        from: diagRound(gap.from),
+        to: diagRound(gap.to),
+        wf: diagRound(gap.watchFrom),
+        media: gap.media,
+        why: gap.reason,
+      };
+    }
+    out.stats = { r: state.stats.retries, w: state.stats.waits, b: state.stats.blocked };
+    return out;
+  }
+
+  function diagSample() {
+    if (!diagState.enabled) return;
+    diag('health', 'sample', diagSnapshot(), true);
+  }
+
+  function diagStack() {
+    try {
+      const stack = (new Error()).stack || '';
+      return stack.split('\n').slice(2, 6).map(function (line) {
+        return line.trim().replace(/^at\s+/, '');
+      }).join(' <- ');
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function diagHeader(xhr, name) {
+    try {
+      return xhr.getResponseHeader(name) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function diagSnapshotLight() {
+    const video = getVideo();
+    const out = {};
+    if (video) {
+      out.ct = diagRound(video.currentTime);
+      out.rs = video.readyState;
+      out.paused = video.paused;
+      out.em = diagRanges(video, 3);
+    }
+    out.vsb = diagRanges(getActiveSourceBuffer('video', video), 3);
+    out.asb = diagRanges(getActiveSourceBuffer('audio', video), 3);
+    const info = diagKernelInfo();
+    if (info) out.k = info;
+    return out;
+  }
+
+  function diagIndex() {
+    try {
+      const raw = pageWindow.localStorage.getItem(DIAG_INDEX_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function diagBuildSession() {
+    return {
+      schema: DIAG_SCHEMA,
+      id: diagState.sessionId,
+      version: SCRIPT_VERSION,
+      startedAt: diagState.startedAt,
+      page: diagPagePath(),
+      ua: diagText((navigator && navigator.userAgent) || '', 200),
+      config: {
+        maxRetries: config.maxRetries,
+        retryInterval: config.retryInterval,
+        waitTimeout: config.waitTimeout,
+        diagnostics: diagState.enabled,
+      },
+      events: diagState.events.slice(-DIAG_MAX_EVENTS),
+    };
+  }
+
+  function diagFlush() {
+    if (!diagState.enabled) return;
+    if (diagState.flushTimer) {
+      clearTimeout(diagState.flushTimer);
+      diagState.flushTimer = null;
+    }
+    if (!diagState.dirty) return;
+    diagState.dirty = false;
+    try {
+      const storage = pageWindow.localStorage;
+      const session = diagBuildSession();
+      storage.setItem(DIAG_SESSION_PREFIX + diagState.sessionId, JSON.stringify(session));
+      const index = diagIndex();
+      if (index.indexOf(diagState.sessionId) < 0) index.push(diagState.sessionId);
+      while (index.length > DIAG_MAX_SESSIONS) {
+        const old = index.shift();
+        try { storage.removeItem(DIAG_SESSION_PREFIX + old); } catch (err) {}
+      }
+      storage.setItem(DIAG_INDEX_KEY, JSON.stringify(index));
+    } catch (err) {
+      if (!diagState.quotaWarned) {
+        diagState.quotaWarned = true;
+        warn('诊断日志写入 localStorage 失败（可能空间不足），仍可在控制台导出', err && err.name);
+      }
+    }
+  }
+
+  function diagCollectSessions() {
+    const sessions = [];
+    try {
+      const index = diagIndex();
+      for (let i = 0; i < index.length; i++) {
+        const id = index[i];
+        if (id === diagState.sessionId) continue;
+        try {
+          const raw = pageWindow.localStorage.getItem(DIAG_SESSION_PREFIX + id);
+          if (raw) sessions.push(JSON.parse(raw));
+        } catch (err) {}
+      }
+    } catch (err) {}
+    sessions.push(diagBuildSession());
+    return sessions;
+  }
+
+  function getDiagnosticsJSON() {
+    return JSON.stringify({
+      schema: DIAG_SCHEMA,
+      exportedAt: new Date().toISOString(),
+      scriptVersion: SCRIPT_VERSION,
+      sessions: diagCollectSessions(),
+    });
+  }
+
+  function exportDiagnostics() {
+    try {
+      const text = getDiagnosticsJSON();
+      const BlobCtor = pageWindow.Blob || Blob;
+      const URLCtor = pageWindow.URL || URL;
+      const blob = new BlobCtor([text], { type: 'application/json' });
+      const url = URLCtor.createObjectURL(blob);
+      const a = pageDocument.createElement('a');
+      const d = new Date();
+      const pad = function (n) { return String(n).padStart(2, '0'); };
+      a.href = url;
+      a.download = 'bili-fix-diag-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) +
+        '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.json';
+      a.style.display = 'none';
+      (pageDocument.body || pageDocument.documentElement).appendChild(a);
+      a.click();
+      setTimeout(function () {
+        a.remove();
+        try { URLCtor.revokeObjectURL(url); } catch (err) {}
+      }, 2000);
+      showStatus('诊断日志已导出（' + Math.max(1, Math.round(text.length / 1024)) + 'KB）', 'ok', 4000);
+      return true;
+    } catch (err) {
+      warn('导出诊断日志失败', err);
+      return false;
+    }
+  }
+
+  function copyDiagnostics() {
+    const text = getDiagnosticsJSON();
+    try {
+      const nav = pageWindow.navigator || navigator;
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        nav.clipboard.writeText(text).then(function () {
+          showStatus('诊断日志已复制（' + Math.max(1, Math.round(text.length / 1024)) + 'KB）', 'ok', 4000);
+        }, function () {
+          showStatus('复制失败，请改用「导出诊断日志」', 'error', 4000);
+        });
+        return true;
+      }
+    } catch (err) {}
+    showStatus('当前环境不支持剪贴板，请改用「导出诊断日志」', 'warn', 4000);
+    return false;
+  }
+
+  function clearDiagnostics() {
+    try {
+      const storage = pageWindow.localStorage;
+      const index = diagIndex();
+      for (let i = 0; i < index.length; i++) {
+        storage.removeItem(DIAG_SESSION_PREFIX + index[i]);
+      }
+      storage.removeItem(DIAG_INDEX_KEY);
+    } catch (err) {}
+    diagState.events = [];
+    diagState.seq = 0;
+    diagState.dirty = false;
+    diagState.throttle = Object.create(null);
+    diagState.sessionId = diagNewSessionId();
+    diagState.startedAt = Date.now();
+    diagState.perfStart = (pageWindow.performance && typeof pageWindow.performance.now === 'function')
+      ? pageWindow.performance.now() : 0;
+    diag('session', 'start', { v: SCRIPT_VERSION, cleared: true, page: diagPagePath() });
+    diagFlush();
+    showStatus('诊断日志已清空', 'ok', 3000);
+  }
+
+  function summarizeDiagnostics() {
+    const sessions = diagCollectSessions();
+    return sessions.map(function (s) {
+      const counts = {};
+      const frags = {};
+      let retries = 0;
+      let effective = 0;
+      let dialogs = 0;
+      const events = (s && s.events) || [];
+      for (let i = 0; i < events.length; i++) {
+        const e = events[i];
+        const key = e.c + '/' + e.e;
+        counts[key] = (counts[key] || 0) + 1;
+        if (e.c === 'xhr' && e.e === 'sent') {
+          const id = e.d && e.d.id;
+          if (id) {
+            if (!frags[id]) frags[id] = { sent: 0, ok: 0, fail: 0, lastStatus: null };
+            frags[id].sent += 1;
+          }
+        } else if (e.c === 'xhr' && e.e === 'result') {
+          const id = e.d && e.d.id;
+          if (id) {
+            if (!frags[id]) frags[id] = { sent: 0, ok: 0, fail: 0, lastStatus: null };
+            if (e.d.ok) frags[id].ok += 1; else frags[id].fail += 1;
+            frags[id].lastStatus = e.d.st;
+          }
+        } else if (e.c === 'retry' && e.e === 'event') {
+          retries += 1;
+          if (e.d && e.d.eff) effective += 1;
+        } else if (e.c === 'dialog' && e.e === 'retry-show') {
+          dialogs += 1;
+        }
+      }
+      return {
+        id: s && s.id,
+        startedAt: s && s.startedAt ? new Date(s.startedAt).toISOString() : null,
+        events: events.length,
+        counts: counts,
+        dialogs: dialogs,
+        retryEvents: retries,
+        effectiveRetries: effective,
+        frags: frags,
+      };
+    });
+  }
+
+  function diagInit() {
+    diagState.enabled = config.diagnostics !== false;
+    diagState.startedAt = Date.now();
+    diagState.perfStart = (pageWindow.performance && typeof pageWindow.performance.now === 'function')
+      ? pageWindow.performance.now() : 0;
+    diag('session', 'start', {
+      v: SCRIPT_VERSION,
+      page: diagPagePath(),
+      ua: diagText((navigator && navigator.userAgent) || '', 200),
+      vis: diagVis(),
+      win: [pageWindow.innerWidth, pageWindow.innerHeight],
+      cfg: {
+        maxRetries: config.maxRetries,
+        retryInterval: config.retryInterval,
+        waitTimeout: config.waitTimeout,
+      },
+      stats: [state.stats.retries, state.stats.waits, state.stats.blocked],
+    });
+    diagFlush();
+  }
+
+  function diagFragEvent(event) {
+    if (!event || typeof event !== 'object') return {};
+    const req = event.request || event;
+    const out = {};
+    if (req.mediaType) out.mt = req.mediaType;
+    if (req.range != null) out.r = diagText(req.range, 40);
+    if (req.index != null) out.ix = req.index;
+    if (req.type) out.type = req.type;
+    if (req.retry != null) out.retry = req.retry;
+    if (req.url) out.u = diagUrl(req.url);
+    if (event.mediaType) out.mt = event.mediaType;
+    if (event.code) out.code = event.code;
+    if (event.error) {
+      const err = event.error;
+      out.err = diagText(typeof err === 'string' ? err : (err.code || err.message || err), 120);
+    }
+    return out;
+  }
+
+  function diagErrorEvent(event) {
+    if (!event || typeof event !== 'object') return {};
+    const out = {};
+    if (event.error) out.error = diagText(event.error, 80);
+    if (event.code) out.code = event.code;
+    if (event.httpCode) out.http = event.httpCode;
+    try {
+      const ev = event.event || {};
+      if (ev.id) out.id = ev.id;
+      if (ev.url) out.u = diagUrl(ev.url);
+      if (ev.request && ev.request.mediaType) out.mt = ev.request.mediaType;
+    } catch (err) {}
+    return out;
+  }
+
+  /* =========================================================================
    * UI 样式
    * ======================================================================= */
 
@@ -392,6 +1009,12 @@
         border-top: 1px solid rgba(255,255,255,.06) !important;
         color: #9499a0 !important; font-size: 11px !important;
       }
+      #bili-fix-panel .bili-fix-diag {
+        display: flex !important; gap: 6px !important; flex-wrap: wrap !important;
+        margin-top: 10px !important; padding-top: 10px !important;
+        border-top: 1px solid rgba(255,255,255,.06) !important;
+      }
+      #bili-fix-panel .bili-fix-diag button { flex: 1 1 auto !important; }
 
       .bili-fix-btn {
         appearance: none !important;
@@ -534,11 +1157,17 @@
       <div class="bili-fix-row"><label for="bili-fix-auto-pause">检测到跳段时自动暂停</label><input id="bili-fix-auto-pause" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-show-status">显示右下角状态条</label><input id="bili-fix-show-status" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-debug">调试日志</label><input id="bili-fix-debug" type="checkbox"></div>
+      <div class="bili-fix-row"><label for="bili-fix-diagnostics">记录诊断埋点</label><input id="bili-fix-diagnostics" type="checkbox"></div>
       <div class="bili-fix-actions">
         <button class="bili-fix-btn bili-fix-btn-primary" data-action="save">保存</button>
         <button class="bili-fix-btn" data-action="defaults">恢复默认</button>
       </div>
-      <div class="bili-fix-hint">修改重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只提高当前页面的上限，刷新后恢复。</div>
+      <div class="bili-fix-diag">
+        <button class="bili-fix-btn bili-fix-btn-small" data-action="export-diag">导出诊断日志</button>
+        <button class="bili-fix-btn bili-fix-btn-small" data-action="copy-diag">复制诊断日志</button>
+        <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-diag">清空诊断日志</button>
+      </div>
+      <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。</div>
     `;
     panel.addEventListener('click', (event) => {
       const action = event.target && event.target.getAttribute && event.target.getAttribute('data-action');
@@ -546,6 +1175,9 @@
       else if (action === 'save') saveSettingsFromPanel();
       else if (action === 'defaults') resetSettingsToDefaults();
       else if (action === 'reset-stats') resetStats();
+      else if (action === 'export-diag') exportDiagnostics();
+      else if (action === 'copy-diag') copyDiagnostics();
+      else if (action === 'clear-diag') clearDiagnostics();
     });
     mountOverlay(panel);
     state.ui.panel = panel;
@@ -563,6 +1195,7 @@
     const autoPause = $('bili-fix-auto-pause');
     const showStatus = $('bili-fix-show-status');
     const debug = $('bili-fix-debug');
+    const diagnostics = $('bili-fix-diagnostics');
     if (maxRetries) maxRetries.value = config.maxRetries;
     if (retryInterval) retryInterval.value = config.retryInterval;
     if (waitTimeout) waitTimeout.value = config.waitTimeout;
@@ -570,6 +1203,7 @@
     if (autoPause) autoPause.checked = !!config.autoPauseOnGap;
     if (showStatus) showStatus.checked = !!config.showStatus;
     if (debug) debug.checked = !!config.debug;
+    if (diagnostics) diagnostics.checked = config.diagnostics !== false;
   }
 
   function saveSettingsFromPanel() {
@@ -585,6 +1219,8 @@
     config.autoPauseOnGap = !!($('bili-fix-auto-pause') && $('bili-fix-auto-pause').checked);
     config.showStatus = !!($('bili-fix-show-status') && $('bili-fix-show-status').checked);
     config.debug = !!($('bili-fix-debug') && $('bili-fix-debug').checked);
+    config.diagnostics = !!($('bili-fix-diagnostics') && $('bili-fix-diagnostics').checked);
+    diagState.enabled = config.diagnostics !== false;
     // 面板保存的是持久化配置；同时把页面内临时上限重置为保存值。
     state.runtimeMaxRetries = config.maxRetries;
     saveConfig();
@@ -592,6 +1228,8 @@
     updateBarVisibility();
     syncPanelFromConfig();
     closeSettings();
+    diag('config', 'saved', { diagnostics: diagState.enabled, maxRetries: config.maxRetries, retryInterval: config.retryInterval });
+    diagFlush();
     showStatus('设置已保存', 'ok', 3000);
     log('设置已保存', config);
   }
@@ -599,6 +1237,7 @@
   function resetSettingsToDefaults() {
     Object.assign(config, DEFAULTS);
     state.runtimeMaxRetries = config.maxRetries;
+    diagState.enabled = config.diagnostics !== false;
     saveConfig();
     applyCoreSettings();
     updateBarVisibility();
@@ -759,16 +1398,17 @@
       }
     }
 
-    // 2. 强制最小重试次数。B 站可能传入 3，这里统一抬到用户配置值。
+    // 2. 强制最小重试次数。B 站可能传入 3，这里统一抬到设置里保存的 config.maxRetries。
+    // 注意不用页面内弹窗阈值 runtimeMaxRetries：弹窗里点“继续重试”只影响提示，
+    // 不能把播放器内核的重试上限也全局改掉。
     if (typeof core.setFragmentLoaderRetryAttempts === 'function') {
       try {
         const originalSetRetryAttempts = core.setFragmentLoaderRetryAttempts;
         core.setFragmentLoaderRetryAttempts = function (value) {
-          // 动态读取运行时上限，弹窗提高上限后下一次调用也能生效。
-          const wanted = Math.max(parseInt(value, 10) || 0, effectiveMaxRetries());
+          const wanted = Math.max(parseInt(value, 10) || 0, config.maxRetries);
           return originalSetRetryAttempts.call(this, wanted);
         };
-        core.setFragmentLoaderRetryAttempts(effectiveMaxRetries());
+        core.setFragmentLoaderRetryAttempts(config.maxRetries);
       } catch (err) {
         warn('包装 setFragmentLoaderRetryAttempts 失败', err);
       }
@@ -804,6 +1444,16 @@
     on('playbackSeeked', onPlaybackSeeked);
     on('splitGapAfterAppendChunk', onSplitGapAfterAppendChunk);
     on('paddingFramesSuccess', onPaddingFramesSuccess);
+    // 额外诊断事件（dash.js 标准事件名；脚本只负责记录，不改变播放器行为）
+    on('fragmentLoadingStarted', (event) => diag('core', 'frag-start', diagFragEvent(event), true));
+    on('fragmentLoadingCompleted', (event) => diag('core', 'frag-done', diagFragEvent(event), true));
+    on('fragmentLoadingAbandoned', (event) => diag('core', 'frag-abandon', diagFragEvent(event)));
+    on('fragmentLoadedError', (event) => diag('core', 'frag-error', diagFragEvent(event)));
+    on('streamInitialized', () => diag('core', 'stream-init', {}));
+    on('playbackWaiting', () => diag('core', 'playback-waiting', {}, true));
+    on('playbackPlaying', () => diag('core', 'playback-playing', {}, true));
+    on('playbackPaused', () => diag('core', 'playback-paused', {}, true));
+    on('error', (event) => diag('core', 'error', diagErrorEvent(event)));
 
     log('已接管 dash.js 核心实例', {
       jumpGaps: typeof core.getJumpGaps === 'function' ? core.getJumpGaps() : 'unknown',
@@ -816,7 +1466,7 @@
     if (!core) return;
     try {
       if (typeof core.setFragmentLoaderRetryAttempts === 'function') {
-        core.setFragmentLoaderRetryAttempts(effectiveMaxRetries());
+        core.setFragmentLoaderRetryAttempts(config.maxRetries);
       }
       if (typeof core.setFragmentLoaderRetryInterval === 'function') {
         core.setFragmentLoaderRetryInterval(config.retryInterval);
@@ -847,6 +1497,7 @@
     return name + '|' + normalizedRange;
   }
 
+  // 仅用于脚本自己的弹窗阈值/状态提示，不传给播放器内核，也不落盘。
   function effectiveMaxRetries() {
     return state.runtimeMaxRetries;
   }
@@ -884,7 +1535,7 @@
     // 状态条和弹窗都用有效次数，不再用播放器给的 retryTimes。
     let record = state.retryRecords.get(identity);
     if (!record) {
-      record = { count: 0, lastEffectiveAt: 0 };
+      record = { count: 0, lastEffectiveAt: 0, autoReloaded: false };
       state.retryRecords.set(identity, record);
     }
     // 同一分片长时间没有重试事件（例如用户暂停很久）后重新开始计数，
@@ -894,13 +1545,35 @@
       record.count = 0;
     }
     const minGap = Math.max(200, config.retryInterval * 0.6);
-    const effective = !record.lastEffectiveAt || now - record.lastEffectiveAt >= minGap;
+    // 换源进行中：旧内核发来的重试事件不计入换源后的次数，也不弹窗。
+    const effective = !state.sourceReloadBusy && (!record.lastEffectiveAt || now - record.lastEffectiveAt >= minGap);
     if (effective) {
       record.count += 1;
       record.lastEffectiveAt = now;
     }
 
     log('requestRetryed', times, { identity, effective, count: record.count }, event);
+
+    // 每条重试事件都把「当时真实状态」带上：播放器是否还在下载、缓冲区间、
+    // 哪个地址、什么 status/code。重现「后台已加载成功却一直重试」时对比这些字段。
+    const retryData = {
+      id: identity,
+      u: diagUrl(event && event.url),
+      times: times,
+      eff: effective,
+      cnt: record.count,
+      st: event && event.status,
+      code: event && event.code,
+      mt: event && event.mediaType,
+      r: event && event.range,
+      rt: event && event.rType,
+      to: event && event.timeout,
+      dl: event && event.downloadTime,
+      lat: event && event.latencyTime,
+      ix: event && event.index,
+      rep: event && event.representationId,
+    };
+    diag('retry', 'event', Object.assign(retryData, diagSnapshotLight()));
 
     if (times > 0 && effective) {
       bumpStat('retries');
@@ -909,7 +1582,38 @@
       }
     }
 
-    if (record.count >= effectiveMaxRetries() && !state.retryDialogKeys.has(identity)) {
+    if (state.sourceReloadBusy) return;
+
+    // 第一次重试也失败（播放器准备第 2 次重试）后，不弹窗，直接自动换源。
+    // 换源会重置全部重试计数；同一分片换源后重新累计，再次达到上限才弹窗。
+    const autoReloadAfter = Math.min(2, Math.max(1, effectiveMaxRetries()));
+    if (effective && !record.autoReloaded && record.count >= autoReloadAfter) {
+      const player = getPlayer();
+      if (player && typeof player.reloadAccess === 'function') {
+        const reloadedRecently = state.sourceReloadAt && now - state.sourceReloadAt < 30000;
+        if (reloadedRecently) {
+          // 刚刚已经换过源，当前这批重试本来就属于“换源后”，继续累计到上限再弹窗。
+          record.autoReloaded = true;
+        } else {
+          if (triggerSourceReload('分片重试失败，自动换源', false)) {
+            record.autoReloaded = true;
+            record.count = 0;
+            record.lastEffectiveAt = 0;
+            state.retryRecords.set(identity, record);
+            diag('script', 'auto-source-reload', { id: identity, count: autoReloadAfter, reason: 'retry-failed' });
+            return;
+          }
+          // 自动换源没能启动（例如暂时没有可用的 video），保持未换源状态，
+          // 后续有效重试会继续尝试；换源前不弹重试上限弹窗。
+        }
+      }
+    }
+
+    const playerNow = getPlayer();
+    const canReload = !!(playerNow && typeof playerNow.reloadAccess === 'function');
+    // 正常路径必须换源后达到上限才弹窗；播放器不支持换源时退回旧规则，避免永远没有提示。
+    if ((record.autoReloaded || !canReload) && record.count >= effectiveMaxRetries() &&
+        !state.retryDialogKeys.has(identity)) {
       state.retryDialogKeys.add(identity);
       showRetryDialog(event, record.count, identity);
     }
@@ -921,6 +1625,7 @@
     if (!video) return;
     const from = Number(event && event.currentTime);
     const to = Number(event && (event.destination != null ? event.destination : event.seekToPosition));
+    diag('core', 'predict-seek', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('predictSeek', event);
     pauseForGap(video, '播放器准备跳过未加载片段，已暂停等待', isFiniteNumber(to) ? to : (isFiniteNumber(from) ? from + 1 : null));
   }
@@ -932,26 +1637,31 @@
     if (!video) return;
     const from = Number(event && event.time);
     const to = Number(event && event.seekToPosition);
+    diag('core', 'jump-gap', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('jumpMediaGap', event);
     pauseForGap(video, '播放器跳过了未加载片段，已暂停等待', isFiniteNumber(to) ? to : null);
   }
 
   function onBufferStalled(event) {
+    diag('core', 'buffer-stalled', { snap: diagSnapshotLight() });
     if (state.pendingGap) return;
     log('bufferStalled', event);
     showStatus('缓冲中，等待片段加载…', 'info', 3000);
   }
 
   function onBufferLoaded(event) {
+    diag('core', 'buffer-loaded', { snap: diagSnapshotLight() });
     if (state.pendingGap) return;
     log('bufferLoaded', event);
   }
 
   function onPlaybackSeeking(event) {
+    diag('core', 'playback-seeking', { seekTime: event && event.seekTime });
     log('playbackSeeking', event);
   }
 
   function onPlaybackSeeked(event) {
+    diag('core', 'playback-seeked', { snap: diagSnapshotLight() });
     log('playbackSeeked', event);
   }
 
@@ -1034,12 +1744,30 @@
     function markFragmentResult(xhr, kind) {
       const st = xhr.__biliFixReq;
       if (!st || !st.isFragment || st.aborted) return;
-      if (kind === 'load' && isSuccessStatus(xhr.status)) {
+      const ok = kind === 'load' && isSuccessStatus(xhr.status);
+      diag('xhr', 'result', {
+        rid: st.rid,
+        id: st.identity,
+        kind: kind,
+        ok: ok,
+        st: xhr.status,
+        dt: st.sentAt ? Date.now() - st.sentAt : -1,
+        bytes: xhr.response ? (xhr.response.byteLength || xhr.response.length || 0) : 0,
+        cr: diagHeader(xhr, 'Content-Range'),
+        cl: diagHeader(xhr, 'Content-Length'),
+        mime: diagText(diagHeader(xhr, 'Content-Type'), 60),
+        host: diagUrl(xhr.responseURL || ''),
+      });
+      if (ok) {
         // 请求成功：清掉节流与有效重试计数，下一次失败从 0 开始。
         state.retrySendAt.delete(st.identity);
         state.retryDoneAt.delete(st.identity);
         state.retryDialogKeys.delete(st.identity);
-        if (st.identity) state.retryRecords.delete(st.identity);
+        if (st.identity) {
+          state.retryRecords.delete(st.identity);
+          // 弹窗还开着时片段已经（由重试或官方自动换源）加载成功：立即收起旧提示。
+          cancelRetryDialog(st.identity, 'fragment-loaded');
+        }
       } else if (xhr.status === 403 || xhr.status === 404) {
         // 403/404 通常意味着分片地址已过期（deadline 过了），重试同一个地址不会成功。
         state.lastUrlExpiredAt = Date.now();
@@ -1056,6 +1784,15 @@
       st.doneHooked = true;
       xhr.addEventListener('readystatechange', function () {
         if (xhr.readyState !== 4 || !st.isFragment) return;
+        diag('xhr', 'done', {
+          rid: st.rid,
+          id: st.identity,
+          st: xhr.status,
+          ok: isSuccessStatus(xhr.status),
+          dt: st.sentAt ? Date.now() - st.sentAt : -1,
+          ab: !!st.aborted,
+          bytes: xhr.response ? (xhr.response.byteLength || xhr.response.length || 0) : 0,
+        });
         if (isSuccessStatus(xhr.status)) {
           state.retryDoneAt.delete(st.identity);
           state.retrySendAt.delete(st.identity);
@@ -1098,6 +1835,7 @@
         markFragmentResult(xhr, kind);
 
         if (!failed) {
+          diag('xhr', 'callback', { rid: st.rid, id: st.identity, kind: kind, delayed: 0 });
           if (typeof original === 'function') original.call(xhr, event);
           return;
         }
@@ -1109,11 +1847,19 @@
         st.delayPending = true;
         st.delayOriginal = original;
         st.delayEvent = event;
+        st.cbScheduledAt = Date.now();
+        diag('xhr', 'callback', { rid: st.rid, id: st.identity, kind: kind, delayed: retryDelay() });
         st.retryTimer = setTimeout(function () {
           const currentState = xhr.__biliFixReq;
           if (currentState !== st || st.aborted) return;
           st.retryTimer = null;
           st.delayPending = false;
+          diag('xhr', 'cb-run', {
+            rid: st.rid,
+            id: st.identity,
+            kind: kind,
+            after: st.cbScheduledAt ? Date.now() - st.cbScheduledAt : -1,
+          });
           const fn = st.delayOriginal;
           const ev = st.delayEvent;
           st.delayOriginal = null;
@@ -1148,6 +1894,7 @@
         if (xhr.readyState === 4 && !isSuccessStatus(xhr.status)) {
           st.delayPending = true;
           if (st.retryTimer) clearTimeout(st.retryTimer);
+          diag('xhr', 'end-delay', { rid: st.rid, id: st.identity, st: xhr.status, ms: retryDelay() });
           st.retryTimer = setTimeout(function () {
             const currentState = xhr.__biliFixReq;
             if (currentState !== st) return;
@@ -1192,7 +1939,10 @@
       if (!st) return originalSend.apply(xhr, arguments);
 
       const url = st.url || '';
-      st.isFragment = /\.m4s(?:$|[?#])/i.test(url) || /upgcxcode/i.test(url);
+      // 只看 URL 路径，不能匹配查询串。B 站埋点会访问
+      // data.bilibili.com/web?... 且参数里带分片地址，原来会把这类请求误当分片。
+      const path = url.split('#')[0].split('?')[0];
+      st.isFragment = /\.m4s$/i.test(path) || /upgcxcode/i.test(path);
       st.identity = retryIdentity(url, st.range);
       if (!st.isFragment) return originalSend.apply(xhr, arguments);
 
@@ -1204,13 +1954,24 @@
       watchFragmentDone(xhr);
 
       const now = Date.now();
+      st.rid = ++diagState.requestSeq;
+      st.sentAt = 0;
       const nextAllowed = state.retrySendAt.get(st.identity) || 0;
+      diag('xhr', 'send', {
+        rid: st.rid,
+        id: st.identity,
+        u: diagUrl(url),
+        r: st.range,
+        wait: nextAllowed > now ? Math.round(nextAllowed - now) : 0,
+      });
       if (now < nextAllowed) {
         if (st.delayTimer) clearTimeout(st.delayTimer);
         st.delayTimer = setTimeout(function () {
           st.delayTimer = null;
           if (st.aborted) return;
           try {
+            st.sentAt = Date.now();
+            diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: st.sentAt - now });
             originalSend.call(xhr, body);
           } catch (err) {
             warn('延迟重试发送失败', err);
@@ -1219,12 +1980,25 @@
         return;
       }
 
+      st.sentAt = Date.now();
+      diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: 0 });
       return originalSend.apply(xhr, arguments);
     };
 
     proto.abort = function () {
       const st = this.__biliFixReq;
       if (st) {
+        if (st.isFragment) {
+          let status = -1;
+          try { status = this.status; } catch (err) {}
+          diag('xhr', 'abort', {
+            rid: st.rid,
+            id: st.identity,
+            st: status,
+            sent: !!st.sentAt,
+            stack: diagStack(),
+          });
+        }
         // abort 的 readystatechange 可能晚于播放器的重试事件到达，
         // 这里同步记录完成时刻，保证重试节流以本次 abort 为基准。
         if (st.isFragment && st.identity) {
@@ -1246,11 +2020,75 @@
   /* =========================================================================
    * SourceBuffer 监控（音频 + 视频）
    * -------------------------------------------------------------------------
-   * 音频和视频是独立的 SourceBuffer，而 video.buffered 是两者并集：
-   * 音频有数据时 video.buffered 看起来正常，会掩盖视频空洞。
-   * 所以这里同时捕获音频和视频 SourceBuffer，分别判断数据是否真的落地。
+   * 音频和视频是独立的 SourceBuffer，而 video.buffered 只反映各 SourceBuffer
+   * 的共同覆盖区间（交集）：既看不出是哪一路缺数据，也不知道每路各自缓冲到哪。
+   * 所以这里同时捕获音频和视频 SourceBuffer，分别判断数据是否真的落地；
+   * 并且要按当前 video 所属的 MediaSource 选择，避免拿到预览/预加载等其它流。
    * 音频 gap 通过 updateend / B 站 gap 事件 / 250ms 轮询三层触发。
    * ======================================================================= */
+
+  function wrapSourceBufferDiag(sb, kind) {
+    if (!sb || sb.__biliFixSbDiag) return;
+    sb.__biliFixSbDiag = true;
+    const sid = sb.__biliFixSbId || '';
+    try {
+      sb.addEventListener('updateend', function () {
+        const last = sb.__biliFixLastAppend;
+        const data = { k: kind, sid: sid, buf: diagRanges(sb, 5) };
+        if (last) {
+          data.bytes = last.bytes;
+          data.ms = Date.now() - last.at;
+          sb.__biliFixLastAppend = null;
+        }
+        diag('sb', 'updateend', data);
+      });
+    } catch (err) {}
+    try {
+      sb.addEventListener('error', function () {
+        diag('sb', 'error', { k: kind, sid: sid, buf: diagRanges(sb, 5) });
+      });
+    } catch (err) {}
+    try {
+      const originalAppend = sb.appendBuffer;
+      if (typeof originalAppend === 'function') {
+        sb.appendBuffer = function (data) {
+          const bytes = data && (data.byteLength || data.length) ? (data.byteLength || data.length) : 0;
+          sb.__biliFixLastAppend = { bytes: bytes, at: Date.now() };
+          diag('sb', 'append', { k: kind, sid: sid, bytes: bytes });
+          try {
+            return originalAppend.apply(this, arguments);
+          } catch (err) {
+            diag('sb', 'append-fail', {
+              k: kind,
+              sid: sid,
+              bytes: bytes,
+              err: diagText(err && err.name || err, 60),
+              msg: diagText(err && err.message || '', 120),
+            });
+            throw err;
+          }
+        };
+      }
+    } catch (err) {}
+    try {
+      const originalRemove = sb.remove;
+      if (typeof originalRemove === 'function') {
+        sb.remove = function (start, end) {
+          diag('sb', 'remove', { k: kind, sid: sid, from: diagRound(start), to: diagRound(end), buf: diagRanges(sb, 4) });
+          return originalRemove.apply(this, arguments);
+        };
+      }
+    } catch (err) {}
+    try {
+      const originalAbort = sb.abort;
+      if (typeof originalAbort === 'function') {
+        sb.abort = function () {
+          diag('sb', 'abort', { k: kind, sid: sid, buf: diagRanges(sb, 4), stack: diagStack() });
+          return originalAbort.apply(this, arguments);
+        };
+      }
+    } catch (err) {}
+  }
 
   function hookSourceBuffers() {
     const MS = pageWindow.MediaSource;
@@ -1260,22 +2098,47 @@
     const originalAdd = proto.addSourceBuffer;
 
     proto.addSourceBuffer = function (mime) {
+      const ms = this;
       const sb = originalAdd.apply(this, arguments);
       try {
         const type = String(mime || '');
-        if (/^video\//i.test(type)) {
-          // 视频可能同时存在主视频和补充帧 SB，保留最新的主视频 SB。
+        const kind = /^video\//i.test(type) ? 'video' : (/^audio\//i.test(type) ? 'audio' : 'other');
+        if (sb) {
+          sb.__biliFixSbId = 'sb' + (diagState.sbSeq = (diagState.sbSeq || 0) + 1);
+          sb.__biliFixMsId = mediaSourceId(ms);
+        }
+        diag('sb', 'add', { mime: type, k: kind, sid: sb && sb.__biliFixSbId, ms: sb && sb.__biliFixMsId });
+        if (kind === 'video' || kind === 'audio') {
+          if (sb) {
+            try {
+              sb.__biliFixMs = ms;
+              let buffers = state.msBuffers.get(ms);
+              if (!buffers) {
+                buffers = {};
+                state.msBuffers.set(ms, buffers);
+              }
+              buffers[kind] = sb;
+            } catch (err) {}
+          }
+        }
+        if (kind === 'video') {
+          // 只作为无法解析 MediaSource 归属时的兜底保留“最新视频 SB”；
+          // 正常判断全部通过 getActiveSourceBuffer()，不会被其它 MediaSource 覆盖。
           state.videoSb = sb;
           state.videoSbMime = type;
+          wrapSourceBufferDiag(sb, kind);
           log('捕获视频 SourceBuffer', type);
-        } else if (/^audio\//i.test(type)) {
+        } else if (kind === 'audio') {
           state.audioSb = sb;
           state.audioSbMime = type;
           state.audioSbReady = false;
-          state.audioGapCandidate = null;
-          try { sb.addEventListener('updateend', onAudioSourceUpdateEnd); } catch (err) {}
+          if (!state.video || videoMediaSource(state.video) === ms) state.audioGapCandidate = null;
+          try { sb.addEventListener('updateend', function () { onAudioSourceUpdateEnd(sb); }); } catch (err) {}
           try { sb.addEventListener('error', onAudioSourceError); } catch (err) {}
+          wrapSourceBufferDiag(sb, kind);
           log('捕获音频 SourceBuffer', type);
+        } else {
+          wrapSourceBufferDiag(sb, kind);
         }
       } catch (err) {
         warn('捕获 SourceBuffer 失败', err);
@@ -1284,12 +2147,20 @@
     };
   }
 
-  function onAudioSourceUpdateEnd() {
-    const sb = state.audioSb;
+  function onAudioSourceUpdateEnd(sb) {
+    sb = sb || state.audioSb;
     if (!sb || !sb.buffered) return;
     try {
-      if (!state.audioSbReady && sb.buffered.length > 0) state.audioSbReady = true;
+      if (sb.buffered.length > 0) {
+        sb.__biliFixAudioReady = true;
+        if (state.audioSb === sb) state.audioSbReady = true;
+      }
     } catch (err) {}
+    // 其它 MediaSource（预览/预加载）的 audio SB 也会触发 updateend，不能让它驱动主播放器的 gap 检查。
+    const video = getVideo();
+    const ms = videoMediaSource(video);
+    const active = getActiveSourceBuffer('audio', video);
+    if (ms ? active !== sb : state.audioSb !== sb) return;
     if (state.audioUpdateTimer) clearTimeout(state.audioUpdateTimer);
     state.audioUpdateTimer = setTimeout(function () {
       state.audioUpdateTimer = null;
@@ -1329,8 +2200,8 @@
   function checkAudioGap() {
     if (!config.autoPauseOnGap) return;
     const video = getVideo();
-    const sb = state.audioSb;
-    if (!video || !sb || !state.audioSbReady) return;
+    const sb = getActiveSourceBuffer('audio', video);
+    if (!video || !sb) return;
     if (video.paused || video.ended || video.readyState < 2) return;
     if (state.pendingGap) return;
     if (Date.now() < state.userSeekUntil) return;
@@ -1387,6 +2258,7 @@
     const to = Number(event.to);
     if (!isFiniteNumber(from) || !isFiniteNumber(to)) return;
     if (to - from < 0.15) return; // 过滤 append 过程中的微小间隙
+    diag('core', 'split-gap', { from: diagRound(from), to: diagRound(to), mediaType: event.mediaType }, true);
     const video = getVideo();
     if (!video || video.paused || state.pendingGap) return;
     const current = video.currentTime;
@@ -1399,6 +2271,9 @@
     const start = Number(event.start);
     const end = Number(event.end);
     if (!isFiniteNumber(start) || !isFiniteNumber(end) || end - start < 0.15) return;
+    if (diagThrottle('padding-frames', 500)) {
+      diag('core', 'padding-frames', { start: diagRound(start), end: diagRound(end), mediaType: event.mediaType });
+    }
     const video = getVideo();
     if (!video || state.pendingGap) return;
     if (video.currentTime < start - 1 || video.currentTime > end + 1) return;
@@ -1440,9 +2315,10 @@
     if (!(target > current + 1.2)) return false;
 
     // 当前缓冲还有较多余量时，可能是正常 seek 或切换，不拦。
-    // 用视频 SourceBuffer 量余量：video.buffered 是音视频并集，音频有数据
-    // 时会显得「还有缓冲」，从而漏拦视频跳段。
-    const end = getBufferedEnd(hasBufferedRanges(state.videoSb) ? state.videoSb : video, current);
+    // 用当前视频所属 MediaSource 的视频 SourceBuffer 量余量：
+    // video.buffered 只是音视频交集，无法分别反映两路各自缓冲到哪。
+    const videoSb = getActiveSourceBuffer('video', video);
+    const end = getBufferedEnd(hasBufferedRanges(videoSb) ? videoSb : video, current);
     if (end - current > 1.5) return false;
 
     // 目标仍在当前缓冲区内，不需要拦。
@@ -1453,6 +2329,7 @@
 
   function handleGapSeek(video, target) {
     bumpStat('blocked');
+    diag('script', 'block-seek', { target: diagRound(target), snap: diagSnapshotLight() });
     log('拦截跳段', video.currentTime, '->', target);
     pauseForGap(video, '已拦截播放器跳过未加载片段，暂停等待加载', target);
   }
@@ -1480,6 +2357,13 @@
     state.expiredHintAt = 0;
     state.wasPlaying = !video.paused;
     bumpStat('waits');
+    diag('script', 'pause-gap', Object.assign({
+      why: state.pendingGap.reason,
+      target: diagRound(state.pendingGap.to),
+      media: state.pendingGap.media,
+      wf: diagRound(state.pendingGap.watchFrom),
+      wasPlaying: state.wasPlaying,
+    }, diagSnapshot()));
 
     try {
       video.pause();
@@ -1503,21 +2387,28 @@
       const kernel = getKernel();
       // 拿不到内核时无法判断是否正在下载，宁可不动，避免打断 append。
       if (!kernel || typeof kernel.isLoadingFragment !== 'function') {
+        diag('script', 'nudge', { why: 'no-kernel' });
         log('无法确认加载状态，保持等待');
         return;
       }
       try {
         if (kernel.isLoadingFragment('video') || kernel.isLoadingFragment('audio')) {
+          diag('script', 'nudge', Object.assign({ why: 'loading' }, diagSnapshotLight()));
           log('播放器仍在加载分片，保持等待，不打断');
           return;
         }
       } catch (err) {
+        diag('script', 'nudge', { why: 'check-fail', err: diagText(err && err.message || err, 100) });
         return;
       }
       const now = Date.now();
-      if (now - state.lastNudgeAt < 5000) return;
+      if (now - state.lastNudgeAt < 5000) {
+        diag('script', 'nudge', { why: 'too-soon', since: now - state.lastNudgeAt });
+        return;
+      }
       state.lastNudgeAt = now;
       const target = Math.max(0, video.currentTime - 0.15);
+      diag('script', 'nudge', Object.assign({ why: 'seek', target: diagRound(target) }, diagSnapshotLight()));
       try {
         if (state.core && typeof state.core.seek === 'function') {
           state.core.seek(target);
@@ -1538,6 +2429,7 @@
     const video = getVideo();
     if (!video) return;
     const target = video.currentTime;
+    diag('script', 'retry-current', { target: diagRound(target), snap: diagSnapshotLight() });
     try {
       if (state.core && typeof state.core.seek === 'function') {
         state.core.seek(target);
@@ -1559,12 +2451,19 @@
   function triggerSourceReload(reason, force) {
     const player = getPlayer();
     if (!player || typeof player.reloadAccess !== 'function') return false;
+    if (state.sourceReloadBusy) return false;
     const now = Date.now();
     // 换源代价大（重建内核），至少间隔 30 秒，避免反复触发。
     if (!force && now - state.sourceReloadAt < 30000) return false;
     const video = getVideo();
     if (!video) return false;
     state.sourceReloadAt = now;
+    state.sourceReloadBusy = true;
+    // 换源后是新的内核/新地址，旧 URL 的重试冷却、计数和待处理弹窗标记全部作废。
+    state.retrySendAt.clear();
+    state.retryDoneAt.clear();
+    state.retryRecords.clear();
+    state.retryDialogKeys.clear();
     const resumeAt = video.currentTime;
     const wasPlaying = !video.paused;
     // 换源与回位期间不要拦 seek，否则会把播放器自己的动作当成跳段。
@@ -1577,6 +2476,7 @@
     state.pendingGap = null;
     stopWatchdog();
     showStatus((reason || '分片地址可能已失效') + '，正在换源重新加载…', 'warn', 0);
+    diag('script', 'source-reload', { phase: 'start', reason: reason || '', force: !!force, resumeAt: diagRound(resumeAt), wasPlaying: wasPlaying });
     log('触发官方换源，恢复位置', resumeAt);
 
     const finish = () => {
@@ -1594,6 +2494,7 @@
       }, 1500);
       if (wasPlaying) v.play().catch(() => {});
       showStatus('已换源，从 ' + fmtTime(resumeAt) + ' 继续播放', 'ok', 4000);
+      diag('script', 'source-reload', { phase: 'resumed', resumeAt: diagRound(resumeAt), snap: diagSnapshotLight() });
       // 换源后原位置如果还要等数据，继续按等待流程守着，避免无声卡住。
       if (wasPlaying) {
         state.pendingGap = {
@@ -1612,12 +2513,15 @@
     Promise.resolve()
       .then(() => player.reloadAccess())
       .then(() => {
+        state.sourceReloadBusy = false;
         // reloadAccess 成功时新内核刚建好，等它稳定再 seek 回去。
         if (state.sourceReloadTimer) clearTimeout(state.sourceReloadTimer);
         state.sourceReloadTimer = setTimeout(finish, 2500);
       })
       .catch((err) => {
+        state.sourceReloadBusy = false;
         warn('换源失败', err);
+        diag('script', 'source-reload', { phase: 'fail', err: diagText(err && (err.message || err.msg) || err, 160) });
         state.userSeekUntil = 0;
         state.sourceReloadAt = 0;
         showStatus('换源失败，保持暂停等待', 'error', 5000);
@@ -1640,9 +2544,17 @@
       }
       const gap = state.pendingGap;
       const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
+      if (diagState.enabled && diagThrottle('watchdog', 1500)) {
+        diag('script', 'watchdog', Object.assign({
+          why: 'wait',
+          startedAgo: Date.now() - startedAt,
+          wf: diagRound(watchFrom),
+        }, diagSnapshot()), true);
+      }
       if (isGapRangeReady(currentVideo, watchFrom)) {
         stopWatchdog();
         state.pendingGap = null;
+        diag('script', 'watchdog', { why: 'recovered', startedAgo: Date.now() - startedAt, wf: diagRound(watchFrom) });
         showStatus('片段已加载，继续播放', 'ok', 3000);
         if (state.wasPlaying) {
           currentVideo.play().catch(() => {});
@@ -1659,6 +2571,7 @@
       }
       if (Date.now() - startedAt > config.waitTimeout * 1000) {
         stopWatchdog();
+        diag('script', 'watchdog', { why: 'timeout', startedAgo: Date.now() - startedAt, wf: diagRound(watchFrom), snap: diagSnapshotLight() });
         showWaitTimeoutDialog(currentVideo);
       }
     }, 500);
@@ -1688,23 +2601,28 @@
 
   // 恢复判断必须同时看视频和音频的数据，否则会出现「音频好了、视频没数据」，
   // 这时 play() 会让浏览器直接跳过没有画面的那一段。
-  // 注意 video.buffered 是音视频并集：音频有数据就会让它看起来有缓冲，
-  // 掩盖视频空洞。所以视频优先用视频 SourceBuffer 判断。
+  // 注意 video.buffered 只是音视频交集，不能分别反映两路各自的缓冲。
+  // 所以恢复判断要分别检查当前视频所属 MediaSource 的视频和音频 SourceBuffer。
   function isGapRangeReady(video, watchFrom) {
     if (!video) return false;
     const at = watchFrom + 0.4;
-    if (hasBufferedRanges(state.videoSb)) {
-      if (!isBuffered(state.videoSb, at, 0.5)) return false;
+    const videoSb = getActiveSourceBuffer('video', video);
+    if (hasBufferedRanges(videoSb)) {
+      if (!isBuffered(videoSb, at, 0.5)) return false;
     } else if (!isBuffered(video, at, 0.5)) {
       return false;
     }
-    if (state.audioSbReady && hasBufferedRanges(state.audioSb)) {
-      if (!isBuffered(state.audioSb, at, 0.5)) return false;
+    const audioSb = getActiveSourceBuffer('audio', video);
+    if (hasBufferedRanges(audioSb)) {
+      if (!isBuffered(audioSb, at, 0.5)) return false;
     }
     return true;
   }
 
   function resetGapState() {
+    if (state.pendingGap || state.watchdog) {
+      diag('script', 'reset-gap', { hadPending: !!state.pendingGap, hadWatchdog: !!state.watchdog });
+    }
     stopWatchdog();
     state.pendingGap = null;
     state.wasPlaying = false;
@@ -1715,16 +2633,23 @@
     if (!video) return;
     const gap = state.pendingGap;
     // 视频 gap 用视频 SourceBuffer 找下一个有数据的位置：
-    // video.buffered 是音视频并集，按并集跳过会落回一个只有音频的区域。
+    // video.buffered 只是音视频交集，不能代表某一路自己的缓冲；
+    // 这里按当前视频所属 MediaSource 的视频/音频 SourceBuffer 找下一段有数据的位置。
     let source = video;
-    if (gap && gap.media === 'audio' && state.audioSb) source = state.audioSb;
-    else if (hasBufferedRanges(state.videoSb)) source = state.videoSb;
+    if (gap && gap.media === 'audio') {
+      const audioSb = getActiveSourceBuffer('audio', video);
+      if (audioSb) source = audioSb;
+    } else {
+      const videoSb = getActiveSourceBuffer('video', video);
+      if (hasBufferedRanges(videoSb)) source = videoSb;
+    }
     const current = video.currentTime;
     const end = getBufferedEnd(source, current);
     const duration = isFinite(video.duration) && video.duration > 0 ? video.duration : current + 10;
     let target = getNextBufferedStart(source, end);
     if (target == null) target = Math.min(duration, current + 10);
     target = Math.max(0, Math.min(target + 0.05, duration - 0.1));
+    diag('script', 'skip-gap', { from: diagRound(current), to: diagRound(target), media: gap && gap.media });
     state.pendingGap = null;
     state.allowSeekOnce = true;
     stopWatchdog();
@@ -1750,9 +2675,10 @@
     state.lastGapCheck = now;
     if (video.readyState < 2 || !video.buffered || video.buffered.length === 0) return;
 
-    // 前方空洞按视频 SourceBuffer 判断：video.buffered 是音视频并集，
-    // 音频还在而视频断了时会看不出来，导致没暂停就跳过画面。
-    const source = hasBufferedRanges(state.videoSb) ? state.videoSb : video;
+    // 前方空洞按当前视频所属 MediaSource 的视频 SourceBuffer 判断：
+    // video.buffered 只是音视频交集，看不出是哪一路缺数据。
+    const videoSb = getActiveSourceBuffer('video', video);
+    const source = hasBufferedRanges(videoSb) ? videoSb : video;
     const current = video.currentTime;
     const end = getBufferedEnd(source, current);
     if (end - current > 0.8) return;
@@ -1779,14 +2705,41 @@
     const item = state.dialogQueue.shift();
     if (!item) return;
     state.dialogActive = true;
+    const ctx = { options: item.options, close: null };
+    state.dialogCurrent = ctx;
     renderDialog(item.options, (value) => {
+      if (state.dialogCurrent === ctx) state.dialogCurrent = null;
       state.dialogActive = false;
       item.resolve(value);
       processDialogQueue();
-    });
+    }, ctx);
   }
 
-  function renderDialog(options, done) {
+  // 分片在用户点按钮前已经加载成功（例如官方软恢复拿到新地址）时，
+  // 自动关闭对应的重试弹窗，避免用户再按过期提示选择“暂停等待”。
+  function cancelRetryDialog(key, why) {
+    let dismissed = false;
+    for (let i = state.dialogQueue.length - 1; i >= 0; i--) {
+      const queued = state.dialogQueue[i];
+      const opt = queued && queued.options;
+      if (opt && opt.dialogType === 'retry' && opt.dialogKey === key) {
+        state.dialogQueue.splice(i, 1);
+        diag('dialog', 'auto-dismiss', { id: key, why: why || 'fragment-loaded', queued: true });
+        queued.resolve('recovered');
+        dismissed = true;
+      }
+    }
+    const current = state.dialogCurrent;
+    if (current && current.options && current.options.dialogType === 'retry' &&
+        current.options.dialogKey === key && typeof current.close === 'function') {
+      diag('dialog', 'auto-dismiss', { id: key, why: why || 'fragment-loaded' });
+      current.close('recovered');
+      dismissed = true;
+    }
+    return dismissed;
+  }
+
+  function renderDialog(options, done, ctx) {
     const overlay = pageDocument.createElement('div');
     overlay.className = 'bili-fix-overlay';
 
@@ -1813,6 +2766,7 @@
       if (state.ui.dialog === overlay) state.ui.dialog = null;
       done(value);
     };
+    if (ctx) ctx.close = finish;
     const onKey = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -1843,10 +2797,19 @@
   function showRetryDialog(event, times, key) {
     const mediaType = event && event.mediaType === 'audio' ? '音频' : '视频';
     const range = event && event.range ? '\n字节范围：' + event.range : '';
+    diag('dialog', 'retry-show', Object.assign({
+      id: key,
+      times: times,
+      mediaType: mediaType,
+      range: event && event.range,
+    }, diagSnapshot()));
+    diagFlush();
     enqueueDialog({
       title: '片段加载持续失败',
+      dialogType: 'retry',
+      dialogKey: key,
       message: mediaType + '片段已连续重试 ' + times + ' 次仍未成功。' + range +
-        '\n\n继续重试会临时提高当前页面的重试上限（不会保存，刷新后恢复原值），并重新请求当前片段；如果地址已失效，会改为换源重新加载。跳过则会放弃缺失片段，声音和画面可能出现不连续。',
+        '\n\n继续重试只调整当前页面内的重试提示阈值，不会修改设置里的最大重试次数，也不保存（刷新后恢复）；随后重新请求当前片段，如果地址已失效，会改为换源重新加载。跳过则会放弃缺失片段，声音和画面可能出现不连续。',
       buttons: [
         { text: '继续重试', value: 'retry', primary: true },
         { text: '跳过这一段', value: 'skip' },
@@ -1854,28 +2817,38 @@
       ],
     }).then((choice) => {
       state.retryDialogKeys.delete(key);
+      if (choice === 'recovered') {
+        diag('dialog', 'retry-choice', { id: key, choice: choice, runtimeMaxRetries: state.runtimeMaxRetries });
+        showStatus('片段已加载成功，已取消重试提示', 'ok', 3000);
+        return;
+      }
       if (choice === 'retry') {
-        // 只提高页面内运行时上限，不写 localStorage；刷新后从持久化配置恢复。
+        // 只提高页面内弹窗阈值：不改 config.maxRetries、不改播放器内核上限，
+        // 也不写 localStorage；刷新后从持久化配置恢复。
         state.runtimeMaxRetries = clamp(state.runtimeMaxRetries + 10, 1, 100);
-        applyCoreSettings();
         // 地址已失效时重试同一个 URL 不会成功，直接走官方换源。
         const expired = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 30000;
         if (expired && triggerSourceReload('分片地址已失效', true)) {
+          diag('dialog', 'retry-action', { id: key, action: 'source-reload' });
           showStatus('地址已失效，正在换源重新加载', 'warn', 5000);
         } else {
+          diag('dialog', 'retry-action', { id: key, action: 'retry-current' });
           retryCurrentFragment();
-          showStatus('本次播放的重试上限已提高到 ' + state.runtimeMaxRetries + ' 次（刷新后恢复）', 'ok', 4000);
+          showStatus('页面内重试提示阈值已提高到 ' + state.runtimeMaxRetries + ' 次（不保存，刷新后恢复）', 'ok', 4000);
         }
       } else if (choice === 'skip') {
         skipGap(getVideo());
       } else {
         pauseForGap(getVideo(), '已暂停，等待片段加载', null);
       }
+      diag('dialog', 'retry-choice', { id: key, choice: choice, runtimeMaxRetries: state.runtimeMaxRetries });
     });
   }
 
   function showWaitTimeoutDialog(video) {
     const expired = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 30000;
+    diag('dialog', 'timeout-show', Object.assign({ expired: expired }, diagSnapshot()));
+    diagFlush();
     enqueueDialog({
       title: '片段加载超时',
       message: '已等待 ' + config.waitTimeout + ' 秒，缺失片段仍未加载成功。' +
@@ -1888,6 +2861,7 @@
         { text: '刷新页面', value: 'reload' },
       ],
     }).then((choice) => {
+      diag('dialog', 'timeout-choice', { choice: choice });
       if (choice === 'wait') {
         nudgeReload(video);
         startWatchdog(video);
@@ -1911,6 +2885,50 @@
    * video 事件
    * ======================================================================= */
 
+  function diagVideoData(video) {
+    return {
+      ct: diagRound(video.currentTime),
+      rs: video.readyState,
+      ns: video.networkState,
+      paused: video.paused,
+      seeking: video.seeking,
+      dur: diagRound(video.duration),
+      rate: video.playbackRate,
+    };
+  }
+
+  // 诊断监听器与脚本业务监听器分开注册：只记录事件与状态，不改变原有行为。
+  function bindDiagVideoEvents(video) {
+    const names = ['play', 'playing', 'pause', 'waiting', 'stalled', 'canplay', 'canplaythrough',
+      'seeking', 'seeked', 'ended', 'loadstart', 'emptied', 'loadedmetadata', 'durationchange',
+      'ratechange', 'suspend', 'abort', 'error'];
+    for (let i = 0; i < names.length; i++) {
+      (function (name) {
+        video.addEventListener(name, function () {
+          const data = diagVideoData(video);
+          if (name === 'error' && video.error) {
+            data.code = video.error.code;
+            data.msg = diagText(video.error.message || '', 100);
+          }
+          diag('video', name, data);
+        });
+      })(names[i]);
+    }
+    video.addEventListener('timeupdate', function () {
+      const wait = state.pendingGap ? 500 : 1500;
+      if (!diagThrottle('video-timeupdate', wait)) return;
+      diag('video', 'timeupdate', diagVideoData(video), true);
+    });
+    video.addEventListener('progress', function () {
+      if (!diagThrottle('video-progress', 1500)) return;
+      diag('video', 'progress', diagVideoData(video), true);
+    });
+    video.addEventListener('volumechange', function () {
+      if (!diagThrottle('video-volume', 1000)) return;
+      diag('video', 'volumechange', { muted: video.muted, volume: diagRound(video.volume) }, true);
+    });
+  }
+
   function bindVideo(video) {
     if (!video) return;
     state.video = video;
@@ -1926,6 +2944,7 @@
     video.addEventListener('emptied', resetGapState);
     video.addEventListener('loadstart', onLoadStart);
     video.addEventListener('error', onVideoError);
+    bindDiagVideoEvents(video);
 
     log('video 已绑定');
   }
@@ -2039,8 +3058,15 @@
 
     const onPointerDown = (event) => {
       const target = event.target;
-      if (target && typeof target.closest === 'function' && target.closest(seekSelector)) {
+      const hit = target && typeof target.closest === 'function' ? target.closest(seekSelector) : null;
+      if (hit) {
         markUserSeek();
+        diag('user', 'seek-click', {
+          cls: diagText(typeof target.className === 'string' ? target.className : '', 80),
+          ev: event.type,
+          x: event.clientX == null ? null : Math.round(event.clientX),
+          y: event.clientY == null ? null : Math.round(event.clientY),
+        });
       }
     };
     pageWindow.addEventListener('pointerdown', onPointerDown, true);
@@ -2055,9 +3081,35 @@
         return;
       }
       if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].indexOf(event.key) >= 0) {
+        diag('user', 'key', { key: event.key });
         markUserSeek();
       }
     }, true);
+
+    pageDocument.addEventListener('visibilitychange', function () {
+      diag('page', 'visibilitychange', { state: diagVis(), hidden: !!pageDocument.hidden });
+      diagSample();
+    });
+    pageWindow.addEventListener('pageshow', function (event) {
+      diag('page', 'pageshow', { persisted: !!(event && event.persisted) });
+    });
+    pageWindow.addEventListener('pagehide', function (event) {
+      diag('page', 'pagehide', { persisted: !!(event && event.persisted) });
+      diagFlush();
+    });
+    pageDocument.addEventListener('freeze', function () {
+      diag('page', 'freeze', {});
+      diagFlush();
+    });
+    pageDocument.addEventListener('resume', function () {
+      diag('page', 'resume', {});
+    });
+    pageWindow.addEventListener('focus', function () {
+      diag('page', 'focus', {});
+    });
+    pageWindow.addEventListener('blur', function () {
+      diag('page', 'blur', {});
+    });
 
     pageDocument.addEventListener('fullscreenchange', onFullscreenChange);
     pageDocument.addEventListener('webkitfullscreenchange', onFullscreenChange);
@@ -2099,13 +3151,21 @@
       GM_registerMenuCommand('显示 Bili 断片守护 UI', () => setPageUIEnabled(true));
       GM_registerMenuCommand('隐藏 Bili 断片守护 UI', () => setPageUIEnabled(false));
       GM_registerMenuCommand('重置断片统计', () => resetStats());
+      GM_registerMenuCommand('导出 Bili 诊断日志', () => exportDiagnostics());
+      GM_registerMenuCommand('清空 Bili 诊断日志', () => clearDiagnostics());
     } catch (err) {
       warn('注册油猴菜单失败', err);
     }
   }
 
   function cleanup() {
+    diag('page', 'cleanup', {});
+    diagFlush();
     stopWatchdog();
+    if (state.diagTimer) {
+      clearInterval(state.diagTimer);
+      state.diagTimer = null;
+    }
     if (state.sourceReloadTimer) {
       clearTimeout(state.sourceReloadTimer);
       state.sourceReloadTimer = null;
@@ -2145,9 +3205,11 @@
     if (pageWindow.__biliLoaderFixInjected) return;
     pageWindow.__biliLoaderFixInjected = true;
 
+    diagInit();
     registerMenuCommands();
     state.player = getPlayer();
     hookXhrRetry();
+    hookMediaSourceUrls();
     hookSourceBuffers();
     hookDashjs();
     hookCurrentTime();
@@ -2155,6 +3217,7 @@
     // 250ms 兜底轮询；音频 SourceBuffer 的 updateend 和 B 站 gap 事件
     // 是主触发路径，轮询只用于防止漏绑/短暂事件窗口。
     state.audioGapTimer = setInterval(checkAudioGap, 250);
+    state.diagTimer = setInterval(diagSample, DIAG_SAMPLE_INTERVAL);
 
     if (pageDocument.readyState === 'loading') {
       pageDocument.addEventListener('DOMContentLoaded', initUI, { once: true });
@@ -2187,6 +3250,21 @@
       effectiveMaxRetries,
       holdRetrySend,
       retryIdentity,
+      getActiveSourceBuffer,
+      videoMediaSource,
+      isGapRangeReady,
+      diag,
+      diagState,
+      diagEvent: diag,
+      diagFlush,
+      diagSample,
+      diagSnapshot,
+      diagKernelInfo,
+      getDiagnosticsJSON,
+      exportDiagnostics,
+      copyDiagnostics,
+      clearDiagnostics,
+      summarizeDiagnostics,
       saveConfig,
       openSettings,
       closeSettings,

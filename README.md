@@ -1,6 +1,6 @@
 # Bilibili 断片修复 · 油猴脚本
 
-解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成“暂停等待加载”，并增强分片重试；同一片段重试超过 10 次后弹窗询问是否继续。
+解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成“暂停等待加载”，并增强分片重试；第一次重试也失败后自动换源，换源后的重试达到上限仍失败才弹窗询问是否继续。
 
 同时直接监控音频 SourceBuffer，检测 B 站静音填充掩盖掉的音频空洞；支持全屏自动隐藏状态条、运行统计和油猴菜单显示/隐藏 UI。
 
@@ -128,16 +128,18 @@ i.setJumpGaps(!0);   // true
 
 ### 第二层：增强重试 + 弹窗
 
-- 包装 `setFragmentLoaderRetryAttempts`，把分片重试次数至少抬到 **10 次**（可在设置面板修改）。
+- 包装 `setFragmentLoaderRetryAttempts`，把分片重试次数至少抬到设置里保存的**最大重试次数**（默认 10 次，可在设置面板修改）。弹窗里的「继续重试」只改页面内提示阈值，不会修改这个值，也不会修改播放器内核的全局重试上限。
 - **发送层节流**：记录每个分片请求的完成时刻（成功、失败、abort、超时都记录），收到 `requestRetryed` 时把「同一分片的下一次发送」推迟到「完成时刻 + 重试间隔」。B 站播放器在 4xx/6xx、连接超时、abort 后立即重试等路径上会使用 0 延迟，只延迟 XHR 失败回调覆盖不到，必须在发送层兜底。
 - **失败回调延迟**：同时包装分片 XHR 的 `onload` / `onerror` / `ontimeout` / `onloadend`，失败时延迟「重试间隔」后再调用原始回调；回调延迟上限 1500 ms，避免与 dash.js 的连接超时冲突。
 - **有效重试计数**：播放器在 abort/超时等路径会在几十毫秒内连发多次 `requestRetryed`，但实际请求已被发送层节流。脚本只把「距上次有效事件达到间隔」的事件算作一次有效重试，状态条显示的是单分片有效次数，不再使用播放器给的 `retryTimes`，也不会因事件连发而疯涨。
 - 监听 `requestRetryed`：
   - 状态条显示「片段加载失败，正在重试 n/上限」
-  - 当有效次数达到上限时弹窗：
-    - **继续重试**：临时把当前页面的上限 +10（**不写入 localStorage**，刷新后恢复）。如果检测到分片返回 403/404（地址已失效），改为触发一次官方换源
+  - **第一次重试也失败后不弹窗，直接自动换源**：当有效重试计数达到 2（说明第 1 次重试已经失败）时，调用 `triggerSourceReload` → `player.reloadAccess()` 重新请求播放地址。换源期间旧内核的重试事件不计数；换源成功后清空旧的重试计数，等新内核稳定后 seek 回原位置继续播放，再重新累计重试次数。30 秒内只自动换源一次；30 秒内已有换源记录的失败重试视为「换源后的重试」，不再重复换源。
+  - **只有换源后的重试再次达到页面内阈值**（初始等于设置里的最大重试次数）时弹窗：
+    - **继续重试**：只把页面内的重试提示阈值 +10，**不改设置里的最大重试次数、不改播放器内核的重试上限、不写入 localStorage**，刷新后恢复。如果检测到分片返回 403/404（地址已失效），改为触发一次官方换源
     - **跳过这一段**：seek 到下一个已缓冲区间
     - **暂停等待**：暂停在当前时间，等待加载
+- 弹窗还开着时，如果同一分片已经加载成功（比如重试成功，或 B 站自动软恢复换了新地址），会自动关闭弹窗并按恢复流程继续，避免用户再按已经过期的提示操作。
 
 ### 第三层：`currentTime` 兜底拦截
 
@@ -157,11 +159,11 @@ i.setJumpGaps(!0);   // true
 
 ### 音频 SourceBuffer 监控
 
-音频和视频是独立的 DASH 流、独立的 SourceBuffer。`video.buffered` 是两者的并集，音频空洞会被视频缓冲掩盖，`currentTime` 也不会跳变，所以仅靠视频缓冲检查无法发现音频中断。
+音频和视频是独立的 DASH 流、独立的 SourceBuffer。`video.buffered` 只反映各 SourceBuffer 缓冲区的交集（音视频都有数据的区间），既无法分辨是哪一路缺数据，也不知道每路各自缓冲到哪里；音频中断时 `currentTime` 也不会跳变，所以仅靠 `video.buffered` 无法准确发现某一侧的缓冲空洞。
 
 脚本会：
 
-- Hook `MediaSource.prototype.addSourceBuffer`，按 `mimeType` 同时捕获音频和视频 SourceBuffer。
+- Hook `URL.createObjectURL` 和 `MediaSource.prototype.addSourceBuffer`：记录 `video.src`（blob 地址）属于哪个 MediaSource，再记录每个 MediaSource 下的音频/视频 SourceBuffer。页面同时存在预览、预加载或其它视频流时，不会把它们的 SourceBuffer 错当成主播放器的缓冲。
 - 音频 `updateend` 后检查音频缓冲，250 ms 轮询兜底。
 - 监听 B 站的 `splitGapAfterAppendChunk`（音频 gap，静音填充之前）和 `paddingFramesSuccess`（音频 gap 已被静音填充）。
 - 当当前播放时间不在音频缓冲区内，或前方音频区间剩余不足 1.2 秒且存在大于 0.15 秒的空洞时，暂停等待。
@@ -173,7 +175,7 @@ i.setJumpGaps(!0);   // true
 暂停后会：
 
 - **不再用反复 seek 来“催”加载**。`seek` 会让 dash.js 重新调度并打断正在下载/追加的分片，数据进不了 buffer；之后回退重播时同一位置仍是空洞，于是又触发等待。脚本只在确认播放器确实没有在加载（`isLoadingFragment()` 为假）时才兜底触发一次，且间隔至少 5 秒。
-- 每 500 ms 检查缺失区间是否已经补上：**视频和音频都要覆盖**才算恢复。视频优先看视频 SourceBuffer（`video.buffered` 是音视频并集，音频有数据会让它看起来有缓冲）。
+- 每 500 ms 检查缺失区间是否已经补上：**视频和音频各自都要覆盖**才算恢复。检查的是当前视频所属 MediaSource 的视频/音频 SourceBuffer，而不是只反映交集的 `video.buffered`。
 - 补上后自动恢复播放（如果暂停前正在播放）。
 - 超过 15 秒仍未加载成功，弹窗询问：
   - **继续等待**
@@ -181,16 +183,16 @@ i.setJumpGaps(!0);   // true
   - **跳过这一段**
   - **刷新页面**
 
-### 重试失败时为什么不自己换源
+### 重试失败后的自动换源
 
 B 站播放器自带的恢复分两级：
 
 - **软恢复 `recoveryAtom.resume`**：分片错误、或缓冲见底且没有在拉分片时立即触发。它会马上 `prefetchPlayUrl()` 拿新地址，再用 `kernelStore.tryUpdateSource` → `dashKernel.updateSource(url)` 轻量换源。`updateSource` 只换 manifest 地址，**不清 buffer、不动播放时间轴**。
 - **硬恢复 `infiniteRetry`**：软恢复失败后，间隔 9 秒（页面隐藏时 15 秒）+ 1 秒 × 次数，重新 `fetchPlayUrl`，最多 4 次，用尽后报错。
 
-所以官方自己就会换源，而且走的是保留缓冲的那条路径。脚本如果在旁边反复 seek，反而会让 buffer 见底、触发 `PLAYER_PLAYBACK_LAG`，把播放器推进「重建内核」的路径，视频就表现为直接跳过一段。
+官方自己的软恢复保留缓冲，但要等播放器把它自己的重试次数耗尽（默认 10 次）并判定失败后才会触发。为了让地址过期或 CDN 线路失效时更早换到新地址，脚本在第一次重试也失败后自动调用 `player.reloadAccess()` 换源；这比官方软恢复重，会重建内核并清空 buffer，所以只做一次（30 秒防抖），并在等新内核稳定 2.5 秒后回到原播放位置、恢复播放，由定时检查守着原位置直到缓冲覆盖。
 
-脚本因此只做两件事：**不打断**（去掉 seek 催加载），**不抢跑**（不自动调用会重置进度的 `reloadAccess`）。只有用户手动点「换源重载」时才调用它，并自动 seek 回原位置。
+脚本仍然不会在正常播放或等待缓冲时反复 seek 催加载，也不会自动调用 `reloadAccess` 以外的内部恢复接口；换源后如果重试仍达到上限，才弹重试弹窗交由用户选择。
 
 ### 附加能力：全屏隐藏、统计和油猴菜单
 
@@ -218,13 +220,14 @@ B 站播放器自带的恢复分两级：
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| 最大重试次数 | 10 | 单个分片的最大重试次数；达到后弹窗。弹窗里的「继续重试」只临时提高当前页面的上限，不写入配置，刷新后恢复 |
+| 最大重试次数 | 10 | 单个分片在播放器内核里的最大重试次数，保存到配置。弹窗里的「继续重试」不修改这个值，只调整当前页面内的重试提示阈值（不保存，刷新后恢复） |
 | 重试间隔 | 1000 ms | 同一分片两次网络请求的最小间隔（以请求完成时刻为基准）；失败回调也按这个时间延迟。为避免与播放器约 2 秒的连接超时冲突，两者实际生效上限都是 1500 ms |
 | 等待超时 | 15 秒 | 暂停等待超过该时间后弹窗 |
 | 关闭播放器预判跳段 | 开启 | 包装 `setJumpGaps`，强制关闭主动跳段 |
 | 检测到跳段时自动暂停 | 开启 | 启用 `currentTime` 拦截和前方空洞检测 |
 | 显示右下角状态条 | 开启 | 关闭后仍可用 `Alt+B` 打开设置 |
 | 调试日志 | 关闭 | 开启后在控制台输出 `[BiliFix]` 日志 |
+| 记录诊断埋点 | 开启 | 默认开启；采集页面、分片请求、播放器内核和缓冲状态，用于排查长时间暂停后的重试异常。关闭后不记录 |
 
 配置保存在 `localStorage` 的 `bili_loader_fix_config_v1` 中，B 站页面之间共享。
 
@@ -247,6 +250,8 @@ B 站播放器自带的恢复分两级：
 - **显示 Bili 断片守护 UI**：显示右下角状态条（等价于在设置中勾选“显示右下角状态条”）
 - **隐藏 Bili 断片守护 UI**：隐藏状态条并关闭设置面板
 - **重置断片统计**：把三项统计清零
+- **导出 Bili 诊断日志**：把最近几个页面会话的埋点导出为 JSON 文件
+- **清空 Bili 诊断日志**：删除当前站点保存的埋点
 
 如果菜单中没有这些项目，请确认脚本已启用，且管理器支持 `GM_registerMenuCommand`（Tampermonkey、Violentmonkey、ScriptCat 均支持）。
 
@@ -283,7 +288,7 @@ window.__biliFix.checkAudioGap()
 // 运行统计
 window.__biliFix.state.stats
 
-// 当前页面生效的重试上限（弹窗「继续重试」会临时提高它，不写入 localStorage）
+// 页面内重试提示阈值（弹窗「继续重试」只改这个值；不改设置里的最大重试次数和播放器内核上限，不写入 localStorage）
 window.__biliFix.state.runtimeMaxRetries
 window.__biliFix.effectiveMaxRetries()
 
@@ -315,13 +320,71 @@ window.__biliFix.showRetryDialog(
 
 `getKernel()` 走的是另一条路：`window.player.__core()` 返回的 dash 内核。它和 `state.core` 一般是同一个实例；即使没能接管 `dashjs`，也可以用它读 `isLoadingFragment()`、判断播放器是否真的在下载，从而避免无效 seek。
 
+### 诊断埋点（排查长时间暂停后重试异常）
+
+1.4.0 开始脚本默认记录诊断埋点，专门用于查两类问题：
+
+- 长时间暂停后继续播放，脚本一直重试到上限并弹窗，但「后台其实已经加载成功」；
+- 刷新页面后同一视频一切正常，为什么刷新前后表现不一样。
+
+#### 记录了哪些内容
+
+所有事件按同一时间线写入，每条带 `q`（会话内序号）、`t`（距会话开始毫秒）、`c`（类别）、`e`（事件名）、`d`（数据）；`h: 1` 表示高频采样，超容量时优先丢弃。
+
+| 类别 `c` | 采集内容 |
+| --- | --- |
+| `session` | 脚本版本、页面地址（去参数）、UA、窗口大小、配置、当时统计 |
+| `page` | `visibilitychange` / `pageshow` / `pagehide` / `freeze` / `resume` / `focus` / `blur` |
+| `video` | `play` / `pause` / `playing` / `waiting` / `stalled` / `seeking` / `seeked` / `ended` / `loadedmetadata` / `ratechange` / `error` 等；`timeupdate`、`progress` 节流采样 |
+| `core` | dash 内核事件：`frag-start` / `frag-done` / `frag-abandon` / `frag-error`、`buffer-stalled`、`buffer-loaded`、`playback-waiting` / `playing` / `paused`、`predict-seek`、`jump-gap`、`split-gap`、`padding-frames`、`stream-init`、`error` |
+| `xhr` | 每个分片的发送（`send` / `sent`，含是否被节流排队）、回调执行（`callback` / `cb-run`，含延迟时间）、请求结果（`result` 含状态码、耗时、`Content-Range`/`Content-Length`/`Content-Type`（字段 `mime`）、响应字节数；`done` 含状态码、耗时、字节数）、`abort`（**附调用栈**，能看出是谁取消了请求） |
+| `retry` | 每次 `requestRetryed` 的原始 `retryTimes`、`status`、`code`、`effective`（是否计入有效重试）、`cnt`（当前有效计数），并平铺当时的快照：`ct`、`rs`、`paused`、`em`（video.buffered）、`vsb`、`asb`、`k`（内核 `bufV`/`bufA`/`loadV`/`loadA`/`urlV`/`urlA` 等） |
+| `sb` | SourceBuffer `add`（含所属 MediaSource 编号 `ms`）/ `appendBuffer`（字节数、抛错）/ `updateend`（耗时、当前 buffered）/ `remove` / `abort` / `error` |
+| `script` | 脚本动作：`pause-gap`、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`、`auto-source-reload`、`reset-gap` |
+| `dialog` | 重试弹窗 / 超时弹窗的显示与用户选择；片段加载成功后自动关闭过期重试弹窗记为 `auto-dismiss` |
+| `health` | 每 5 秒一次的状态快照：`v`（currentTime / paused / readyState / networkState / seeking / ended / duration / rate / buffered）、`vsb`、`asb`（当前视频所属 MediaSource 的视频/音频 SourceBuffer 缓冲）、`k`（内核缓冲、是否在加载、当前 CDN URL）、`gap`、`stats` |
+| `user` | 用户点击进度条 / 方向键的 seek 意图 |
+| `config` | 设置保存 |
+
+分片 URL 做了脱敏：只保留主机名、文件名，以及 `deadline` / `expires` / `txTime` / `wsTime` 这类可能影响「地址是否过期」的时间参数，不保存完整 query、Cookie 或请求头。
+
+#### 存储与导出
+
+- 每次页面加载创建一个「会话」，事件写入 `localStorage` 的 `bili_loader_fix_diag_s_<会话ID>`，索引在 `bili_loader_fix_diag_index_v1`。
+- 每个会话最多保留最近 2500 条事件；超出时优先删除最早的高频事件（`h: 1`），关键事件予以保留。
+- **保留最近 3 个会话**，所以刷新页面后，刷新前的异常会话与刷新后的正常会话会同时存在，便于直接对比。
+- 导出：点击右下角状态条（或按 `Alt+B`）打开设置面板，点「导出诊断日志」下载 JSON；也可以点「复制诊断日志」复制到剪贴板。油猴菜单中也有「导出 Bili 诊断日志」。
+- 控制台方式：
+
+```js
+window.__biliFix.exportDiagnostics()      // 下载 JSON
+window.__biliFix.getDiagnosticsJSON()     // 返回包含所有会话的 JSON 字符串
+window.__biliFix.summarizeDiagnostics()   // 按会话汇总：事件计数、分片成功/失败次数、重试次数、弹窗次数
+window.__biliFix.diagState.events         // 当前会话事件数组
+window.__biliFix.clearDiagnostics()       // 清空当前站点保存的全部诊断日志
+```
+
+导出文件结构为 `{ schema, exportedAt, scriptVersion, sessions: [...] }`，`sessions` 按时间从旧到新排列，每个会话包含 `id`、`startedAt`、`page`、`ua`、`config` 和 `events`。
+
+#### 怎么用它定位「一直重试但后台已加载」
+
+1. 复现问题：暂停很久 → 继续播放 → 等到弹窗；如果愿意，再刷新页面确认恢复正常。
+2. 打开设置面板，点「导出诊断日志」，把 JSON 文件提供给排查者（或自己用上面的 `summarizeDiagnostics()` 看汇总）。
+3. 重点对比同一分片在异常会话与刷新后会话里的记录：
+   - `xhr/send` → `sent` 的 `wait` 与 `waited`：实际请求是否被脚本延迟；
+   - `xhr/result` / `xhr/done` 的 `st`、`ok`、`dt`、`bytes`、`cr`：请求是否真的失败（还是浏览器拿到了数据却被上层当成失败）；
+   - `xhr/abort` 的 `stack`：如果分片在成功前被取消，这里是取消方的调用栈；
+   - `retry/event` 的 `times`、`eff`、`cnt` 和同一时刻的 `k.loadV`/`k.loadA`、`em`/`vsb`/`asb`：重试事件爆发时播放器是否还在下载、缓冲里到底有没有数据；
+   - `sb/append` → `sb/updateend` 的 `bytes`、`ms`、`buf`：数据有没有真正追加进 SourceBuffer；
+   - `video/waiting`、`play`、`pause`、`playing`、`seeking`、`seeked` 与 `core/*` 的先后顺序：看是脚本先暂停、播放器先跳段，还是恢复播放后又被判定为空洞。
+
 ---
 
 ## 六、已知限制
 
 1. **播放器改版风险**：脚本依赖 dash.js 的 `setJumpGaps`、`setFragmentLoaderRetryAttempts` 和 `requestRetryed` 事件。B 站更新播放器后，这些内部接口可能改名或移除。
 2. **不是网络修复**：脚本只改变播放器的行为，不能修复 CDN 故障、DNS 污染或本地网络问题。
-3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功。脚本会把状态条提示改成「等待播放器自动换源」，交给 B 站自己的软恢复 `recoveryAtom.resume` 处理（它会立刻重新请求 playurl 并保留缓冲）。如果播放器一直没恢复，可以在超时弹窗里点「换源重载」手动触发，代价是进度会重建一次。
+3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功。第一次重试也失败后，脚本会自动调用 `triggerSourceReload` → `player.reloadAccess()` 重新请求播放地址（重建内核并回到原位置继续，30 秒内只自动触发一次）；换源后重试达到上限仍失败才弹重试弹窗。等待缓冲超时后也可以手动点「换源重载」。
 4. **长时间等待**：关闭 `jumpGaps` 后，如果缺失片段永远加载不上，视频会停在空洞前等待，直到超时弹窗。你可以选择“跳过这一段”继续观看。
 5. **直播/互动视频/DRM**：这些场景可能使用不同的播放路径，脚本未做针对性适配。
 6. **多个视频元素**：脚本只守护页面上被识别为主播放器的第一个 `video`；广告、预览等次要视频不会被拦截。
@@ -330,9 +393,9 @@ window.__biliFix.showRetryDialog(
 9. **统计持久化**：统计按站点保存在 `localStorage`，清除站点数据、换浏览器或使用隐私模式后会清零。
 10. **XHR 重试间隔**：发送层节流和失败回调延迟都依赖 hook `XMLHttpRequest`。B 站点播分片当前走 `XHRLoader`（`useFetch` 只在低延迟直播时开启），所以有效；如果以后点播也改用 `fetch` 加载分片，这条路径会失效，需要补 `fetch` hook。
 11. **P2P / NC 通道**：B 站播放器在加载了 P2P SDK（`window.bpNC`）时，可能改走 NC 下载器，这条通道不经过 `XMLHttpRequest`，脚本无法在发送层节流；此时只能靠事件层的有效计数抑制状态条和弹窗的误报，实际请求间隔由播放器决定。可在控制台用 `!!window.bpNC` 判断当前页面是否加载了 P2P SDK。
-12. **SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建 MediaSource，两个 SourceBuffer 都抓不到，此时恢复判断退回 `video.buffered`（并集），可能漏判视频空洞；刷新页面即可恢复精确判断。
-13. **多音轨/直播**：音频监控按最新的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
-14. **主动换源能力有限**：`window.player` 只暴露 `reloadAccess()`，没有直接暴露内部 `rootStore`。`reloadAccess` 会重建内核、把进度归零，所以脚本不自动调用它；真正「保留缓冲」的 `recoveryAtom.resume` 和 `kernelStore.tryUpdateSource` 需要 `rootStore`，属于播放器内部链路，脚本不越界调用。
+12. **SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `URL.createObjectURL` 和 `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建并挂载 MediaSource，就抓不到对应的 SourceBuffer，此时恢复判断退回旧的兜底值，可能看错缓冲；刷新页面即可恢复精确判断。
+13. **多音轨/直播**：音频监控按当前视频所属 MediaSource 的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
+14. **自动换源代价**：`window.player` 只暴露 `reloadAccess()`，没有直接暴露内部 `rootStore`；脚本的自动换源和手动「换源重载」都用它。它会重建内核、清空 buffer 并把进度归零，所以脚本先记录当前位置，等新内核稳定 2.5 秒后再 seek 回去并继续播放，期间会短暂中断；真正「保留缓冲」的 `recoveryAtom.resume` 和 `kernelStore.tryUpdateSource` 属于播放器内部链路，脚本不越界调用。
 
 ---
 
