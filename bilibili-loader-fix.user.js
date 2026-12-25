@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.4.2
-// @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
+// @version      1.4.3
+// @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；保证至少提前 10 秒缓冲后续分片；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -37,20 +37,22 @@
    *      从源头阻止“预判跳段”。
    *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
    *      第一次重试也失败后自动换源；换源后的重试再次达到上限才弹窗询问。
-   *   3. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
+   *   3. 把播放器的缓冲目标下限固定为 10 秒，保证至少提前 10 秒加载后续分片。
+   *   4. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
    *      试图跳过未加载区间，就暂停并等待，而不是让它跳过去。
    * ======================================================================= */
 
   const STORAGE_KEY = 'bili_loader_fix_config_v1';
   const STATS_KEY = 'bili_loader_fix_stats_v1';
   const LOG_PREFIX = '[BiliFix]';
-  const SCRIPT_VERSION = '1.4.2';
+  const SCRIPT_VERSION = '1.4.3';
   const DIAG_INDEX_KEY = 'bili_loader_fix_diag_index_v1';
   const DIAG_SESSION_PREFIX = 'bili_loader_fix_diag_s_';
   const DIAG_SCHEMA = 1;
   const DIAG_MAX_EVENTS = 2500;    // 单个会话保留的事件数，超出时优先丢最早的高频采样
   const DIAG_MAX_SESSIONS = 3;     // localStorage 保留最近几次页面会话，刷新后可对比
   const DIAG_SAMPLE_INTERVAL = 5000; // 定期健康采样间隔（毫秒）
+  const MIN_BUFFER_AHEAD = 10;     // 保证至少提前 10 秒加载后续分片，避免缓冲见底才开始补数据
 
   const DEFAULTS = Object.freeze({
     maxRetries: 10,          // 分片最大重试次数
@@ -491,6 +493,23 @@
         info.appending = !!kernel.state.appendingSourceState;
         info.fakeSw = !!kernel.state.fakeSwitching;
         info.updating = !!kernel.state.srcUpdating;
+      }
+    } catch (err) {
+      /* ignore */
+    }
+    try {
+      const core = state.core;
+      if (core) {
+        const targets = [
+          ['stable', 'getStableBufferTime'],
+          ['top', 'getBufferTimeAtTopQuality'],
+          ['long', 'getBufferTimeAtTopQualityLongForm'],
+        ];
+        for (const [key, getter] of targets) {
+          if (typeof core[getter] !== 'function') continue;
+          const value = Number(core[getter]());
+          if (isFinite(value)) info[key] = diagRound(value);
+        }
       }
     } catch (err) {
       /* ignore */
@@ -1379,6 +1398,47 @@
     }, 1000);
   }
 
+  // dash.js 用「当前缓冲余量 < 缓冲目标」来决定是否继续请求下一片：
+  // 视频目标取 stableBufferTime 或 bufferTimeAtTopQuality(LongForm)，音频跟随视频。
+  // B 站的动态缓冲、试看限制、切清晰度时的 bufferCap 都可能把目标临时调到 10 秒以下，
+  // 导致播放位置快到了才开始补数据。这里给三个缓冲目标加下限，只抬高低于 10 秒的值，
+  // 不改变 B 站设的更大缓冲目标；暂停时是否后台加载仍由播放器自己的 scheduleWhilePaused 决定。
+  function enforceMinBufferAhead(core) {
+    if (!core) return;
+    const targets = [
+      ['setStableBufferTime', 'getStableBufferTime'],
+      ['setBufferTimeAtTopQuality', 'getBufferTimeAtTopQuality'],
+      ['setBufferTimeAtTopQualityLongForm', 'getBufferTimeAtTopQualityLongForm'],
+    ];
+    for (const [setter, getter] of targets) {
+      if (typeof core[setter] !== 'function') continue;
+      try {
+        if (!core[setter].__biliFixBufferFloor) {
+          const original = core[setter];
+          const wrapped = function (value) {
+            const num = Number(value);
+            if (value !== undefined && value !== null && value !== '' &&
+                isFinite(num) && num < MIN_BUFFER_AHEAD) {
+              return original.call(this, MIN_BUFFER_AHEAD);
+            }
+            return original.apply(this, arguments);
+          };
+          wrapped.__biliFixBufferFloor = true;
+          core[setter] = wrapped;
+        }
+        if (typeof core[getter] === 'function') {
+          const current = core[getter]();
+          if (typeof current === 'number' && isFinite(current) && current < MIN_BUFFER_AHEAD) {
+            core[setter](MIN_BUFFER_AHEAD);
+            diag('core', 'buffer-floor', { name: setter, from: diagRound(current), to: MIN_BUFFER_AHEAD });
+          }
+        }
+      } catch (err) {
+        warn('设置最小缓冲目标失败：' + setter, err);
+      }
+    }
+  }
+
   function setupCore(core) {
     if (!core || core.__biliFixSetup) return;
     core.__biliFixSetup = true;
@@ -1427,7 +1487,10 @@
       }
     }
 
-    // 4. 监听重试与跳段事件。
+    // 4. 保证播放器至少提前 10 秒加载后续分片，避免缓冲见底才开始补数据。
+    enforceMinBufferAhead(core);
+
+    // 5. 监听重试与跳段事件。
     const on = (name, handler) => {
       try {
         if (typeof core.on === 'function') core.on(name, handler);
@@ -1464,6 +1527,7 @@
   function applyCoreSettings() {
     const core = state.core;
     if (!core) return;
+    enforceMinBufferAhead(core);
     try {
       if (typeof core.setFragmentLoaderRetryAttempts === 'function') {
         core.setFragmentLoaderRetryAttempts(config.maxRetries);

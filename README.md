@@ -1,6 +1,6 @@
 # Bilibili 断片修复 · 油猴脚本
 
-解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成“暂停等待加载”，并增强分片重试；第一次重试也失败后自动换源，换源后的重试达到上限仍失败才弹窗询问是否继续。
+解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成“暂停等待加载”，保证至少提前 10 秒缓冲后续内容，并增强分片重试；第一次重试也失败后自动换源，换源后的重试达到上限仍失败才弹窗询问是否继续。
 
 同时直接监控音频 SourceBuffer，检测 B 站静音填充掩盖掉的音频空洞；支持全屏自动隐藏状态条、运行统计和油猴菜单显示/隐藏 UI。
 
@@ -115,7 +115,7 @@ i.setJumpGaps(!0);   // true
 
 ## 二、脚本做了什么
 
-脚本分三层工作，并额外监控音频 SourceBuffer：
+脚本做以下几件事，并额外监控音频 SourceBuffer：
 
 ### 第一层：从源头关闭跳段
 
@@ -125,6 +125,18 @@ i.setJumpGaps(!0);   // true
 - 主动调用 `setJumpGaps(false)`。
 
 这样播放器不会在缓冲剩余 0.5 秒时主动跳到下一段，而是让浏览器自然进入 `waiting` 状态，停在缺失片段前等待。
+
+### 提前加载后续内容（至少 10 秒）
+
+dash.js 用「当前缓冲余量 < 缓冲目标」来决定是否继续请求下一片：视频目标取 `stableBufferTime`、`bufferTimeAtTopQuality` 或 `bufferTimeAtTopQualityLongForm`，音频目标跟随视频缓冲。
+
+脚本在接管内核后，给这三个缓冲目标设置下限 **10 秒**：
+
+- 包装 `setStableBufferTime`、`setBufferTimeAtTopQuality`、`setBufferTimeAtTopQualityLongForm`，只把低于 10 秒的值抬到 10 秒；B 站原本设置的更大目标（例如动态缓冲的 20 秒、长视频的 40/70 秒）保持不变。
+- 初始化时如果当前目标已经低于 10 秒，也会立即抬高。
+- 不修改暂停时是否后台加载（`scheduleWhilePaused`），避免长时间暂停时后台继续消耗流量和重试次数。
+
+这样播放位置前面始终至少保有 10 秒的已加载内容（网络跟得上时），不会等到缓冲快见底才开始请求下一片。
 
 ### 第二层：增强重试 + 弹窗
 
@@ -342,7 +354,7 @@ window.__biliFix.showRetryDialog(
 | `sb` | SourceBuffer `add`（含所属 MediaSource 编号 `ms`）/ `appendBuffer`（字节数、抛错）/ `updateend`（耗时、当前 buffered）/ `remove` / `abort` / `error` |
 | `script` | 脚本动作：`pause-gap`、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`、`auto-source-reload`、`reset-gap` |
 | `dialog` | 重试弹窗 / 超时弹窗的显示与用户选择；片段加载成功后自动关闭过期重试弹窗记为 `auto-dismiss` |
-| `health` | 每 5 秒一次的状态快照：`v`（currentTime / paused / readyState / networkState / seeking / ended / duration / rate / buffered）、`vsb`、`asb`（当前视频所属 MediaSource 的视频/音频 SourceBuffer 缓冲）、`k`（内核缓冲、是否在加载、当前 CDN URL）、`gap`、`stats` |
+| `health` | 每 5 秒一次的状态快照：`v`（currentTime / paused / readyState / networkState / seeking / ended / duration / rate / buffered）、`vsb`、`asb`（当前视频所属 MediaSource 的视频/音频 SourceBuffer 缓冲）、`k`（内核缓冲、是否在加载、当前 CDN URL、当前缓冲目标 `stable`/`top`/`long`）、`gap`、`stats` |
 | `user` | 用户点击进度条 / 方向键的 seek 意图 |
 | `config` | 设置保存 |
 
@@ -396,6 +408,7 @@ window.__biliFix.clearDiagnostics()       // 清空当前站点保存的全部�
 12. **SourceBuffer 捕获时机**：脚本在 `document-start` 时 hook `URL.createObjectURL` 和 `MediaSource.prototype.addSourceBuffer`。如果脚本注入晚于播放器创建并挂载 MediaSource，就抓不到对应的 SourceBuffer，此时恢复判断退回旧的兜底值，可能看错缓冲；刷新页面即可恢复精确判断。
 13. **多音轨/直播**：音频监控按当前视频所属 MediaSource 的 `audio/*` SourceBuffer 工作；多音轨、直播或特殊 DRM 场景可能需要额外适配。
 14. **自动换源代价**：`window.player` 只暴露 `reloadAccess()`，没有直接暴露内部 `rootStore`；脚本的自动换源和手动「换源重载」都用它。它会重建内核、清空 buffer 并把进度归零，所以脚本先记录当前位置，等新内核稳定 2.5 秒后再 seek 回去并继续播放，期间会短暂中断；真正「保留缓冲」的 `recoveryAtom.resume` 和 `kernelStore.tryUpdateSource` 属于播放器内部链路，脚本不越界调用。
+15. **缓冲下限是目标不是网速保证**：脚本保证播放器设置的缓冲目标不低于 10 秒，但实际能否提前加载 10 秒仍取决于网络和 CDN。如果 B 站因试看、切清晰度或内存配额主动把缓冲上限压到 10 秒以下，脚本也会把它抬回 10 秒；需要完全保留 B 站的临时上限时，请停用脚本后对比。
 
 ---
 
