@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.4.5
-// @description  阻止 B 站播放器跳过未加载的视频片段，改为等待加载且不暂停视频；默认至少提前 20 秒缓冲后续分片（可配置）；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
+// @version      1.5.0
+// @description  阻止 B 站播放器跳过未加载的视频片段，改为等待加载且不暂停视频；默认至少提前 20 秒缓冲后续分片（可配置）；分片加载失败自动重试，第一次重试也失败后轻量换源（不重建内核、不清缓冲）；已加载分片缓存到本页 IndexedDB，回退/拖动时优先回放；重试达到上限才弹窗询问；支持诊断、设置和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -32,31 +32,45 @@
    * 时主动 seek 到下一个已缓冲区间（日志："Jumping media gap" /
    * "Gap has been predicted"），于是观众看到的就是“直接跳过一段”。
    *
-   * 本脚本做三件事：
+   * 本脚本主要做这些事：
    *   1. 接管 pageWindow.dashjs.MediaPlayer 创建的实例，强制关闭 jumpGaps，
    *      从源头阻止“预判跳段”。
    *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
-   *      第一次重试也失败后自动换源；换源后的重试再次达到上限才弹窗询问。
+   *      第一次重试也失败后轻量换源；换源后的重试再次达到上限才弹窗询问。
    *   3. 把播放器的缓冲目标下限设为可配置值（默认 20 秒），保证提前加载后续分片。
    *   4. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
    *      试图跳过未加载区间，就拦截这次跳段并等待加载，而不是让它跳过去；
    *      加载等待期间不暂停视频，由浏览器自然缓冲。
+   *   5. 普通 /video/ 页自动换源时重新请求 playurl，再调用 core.updateSource()
+   *      替换流地址；不重建内核、不清已有缓冲，也不重置播放时间。手动重试弹窗
+   *      里的失效换源 / 超时弹窗里的换源重载仍走 player.reloadAccess() 重入口。
+   *   6. 成功下载的 .m4s 分片在本页会话内额外缓存到 IndexedDB；同一分片再次
+   *      被请求时（CDN/签名变化不影响）直接从缓存回放给播放器，刷新或关闭页面
+   *      后失效清理；残留会话在下次打开 B 站页面时清扫。
    * ======================================================================= */
 
   const STORAGE_KEY = 'bili_loader_fix_config_v1';
   const STATS_KEY = 'bili_loader_fix_stats_v1';
   const LOG_PREFIX = '[BiliFix]';
-  const SCRIPT_VERSION = '1.4.5';
+  const SCRIPT_VERSION = '1.5.0';
   const DIAG_INDEX_KEY = 'bili_loader_fix_diag_index_v1';
   const DIAG_SESSION_PREFIX = 'bili_loader_fix_diag_s_';
   const DIAG_SCHEMA = 1;
   const DIAG_MAX_EVENTS = 2500;    // 单个会话保留的事件数，超出时优先丢最早的高频采样
   const DIAG_MAX_SESSIONS = 3;     // localStorage 保留最近几次页面会话，刷新后可对比
   const DIAG_SAMPLE_INTERVAL = 5000; // 定期健康采样间隔（毫秒）
+  const SEGMENT_CACHE_DB_NAME = 'bili_loader_fix_segment_cache_v1';
+  const SEGMENT_CACHE_DB_VERSION = 1;
+  const SEGMENT_CACHE_STORE = 'segments';
+  const SEGMENT_CACHE_SESSIONS_STORE = 'sessions';
+  const SEGMENT_CACHE_SESSION_STORAGE_KEY = 'bili_loader_fix_cache_session_v1';
+  const SEGMENT_CACHE_LOCK_PREFIX = 'bili_loader_fix_cache_lock_';
   const DEFAULTS = Object.freeze({
     maxRetries: 10,          // 分片最大重试次数
     retryInterval: 1000,     // 重试基础间隔（毫秒）
     minBufferAhead: 20,      // 缓冲目标下限（秒，10–120），提前加载后续分片
+    segmentCache: true,      // 把已加载分片缓存到当前页面会话的 IndexedDB（刷新/关闭后清理）
+    segmentCacheLimitMB: 512, // 分片缓存上限（MB，32–4096）
     disableJumpGaps: true,   // 关闭 dash.js 的 jumpGaps（预判跳段）
     autoPauseOnGap: true,    // 检测到跳段/缓冲空洞时拦截并进入等待（不暂停视频；键名沿用旧名）
     waitTimeout: 15,         // 等待加载超时（秒）
@@ -96,7 +110,7 @@
     runtimeMaxRetries: config.maxRetries, // 页面内弹窗阈值，不写 localStorage，也不改播放器内核上限
     lastUrlExpiredAt: 0,        // 最近一次分片 403/404（链接失效）时刻
     expiredHintAt: 0,           // 最近一次提示「等待换源」的时刻
-    sourceReloadAt: 0,          // 最近一次触发官方换源的时刻
+    sourceReloadAt: 0,          // 最近一次触发换源（轻量或手动重入口）的时刻
     sourceReloadTimer: null,
     sourceReloadBusy: false,    // 换源进行中：旧内核的重试事件不计入换源后的次数
     diagTimer: null,
@@ -112,6 +126,23 @@
     fullscreenHidden: false,
     lastFullscreenState: null,
     ui: { bar: null, panel: null, dialog: null },
+  };
+
+  // 当前页面的分片缓存会话。内存里只保留索引，用来在 XHR send 时同步判断
+  // “这个分片本页已经下载过”；真正的字节放在 IndexedDB。
+  const segmentCacheState = {
+    enabled: false,
+    initialized: false,
+    starting: false,
+    supported: false,
+    db: null,
+    sessionId: '',
+    previousSessionId: '',
+    scope: '',
+    index: new Map(),         // key -> { size, ts, scope, pending }
+    totalBytes: 0,
+    generation: 0,
+    lastError: '',
   };
 
   /* =========================================================================
@@ -152,6 +183,7 @@
     cfg.maxRetries = clamp(parseInt(cfg.maxRetries, 10) || DEFAULTS.maxRetries, 1, 100);
     cfg.retryInterval = clamp(parseInt(cfg.retryInterval, 10) || DEFAULTS.retryInterval, 200, 10000);
     cfg.minBufferAhead = clamp(parseInt(cfg.minBufferAhead, 10) || DEFAULTS.minBufferAhead, 10, 120);
+    cfg.segmentCacheLimitMB = clamp(parseInt(cfg.segmentCacheLimitMB, 10) || DEFAULTS.segmentCacheLimitMB, 32, 4096);
     cfg.waitTimeout = clamp(parseInt(cfg.waitTimeout, 10) || DEFAULTS.waitTimeout, 5, 120);
     return cfg;
   }
@@ -685,6 +717,9 @@
       config: {
         maxRetries: config.maxRetries,
         retryInterval: config.retryInterval,
+        minBufferAhead: config.minBufferAhead,
+        segmentCache: config.segmentCache !== false,
+        segmentCacheLimitMB: config.segmentCacheLimitMB,
         waitTimeout: config.waitTimeout,
         diagnostics: diagState.enabled,
       },
@@ -872,6 +907,9 @@
       cfg: {
         maxRetries: config.maxRetries,
         retryInterval: config.retryInterval,
+        minBufferAhead: config.minBufferAhead,
+        segmentCache: config.segmentCache !== false,
+        segmentCacheLimitMB: config.segmentCacheLimitMB,
         waitTimeout: config.waitTimeout,
       },
       stats: [state.stats.retries, state.stats.waits, state.stats.blocked],
@@ -1173,6 +1211,8 @@
       <div class="bili-fix-row"><label for="bili-fix-max-retries">最大重试次数</label><input id="bili-fix-max-retries" type="number" min="1" max="100" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-retry-interval">重试间隔（毫秒）</label><input id="bili-fix-retry-interval" type="number" min="200" max="10000" step="100"></div>
       <div class="bili-fix-row"><label for="bili-fix-buffer-ahead">提前加载时长（秒）</label><input id="bili-fix-buffer-ahead" type="number" min="10" max="120" step="1"></div>
+      <div class="bili-fix-row"><label for="bili-fix-segment-cache">分片缓存到磁盘（刷新/关闭后清空）</label><input id="bili-fix-segment-cache" type="checkbox"></div>
+      <div class="bili-fix-row"><label for="bili-fix-cache-limit">分片缓存上限（MB）</label><input id="bili-fix-cache-limit" type="number" min="32" max="4096" step="32"></div>
       <div class="bili-fix-row"><label for="bili-fix-wait-timeout">等待超时（秒）</label><input id="bili-fix-wait-timeout" type="number" min="5" max="120" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-disable-jump">关闭播放器预判跳段</label><input id="bili-fix-disable-jump" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-auto-pause">启用跳段检测与等待</label><input id="bili-fix-auto-pause" type="checkbox"></div>
@@ -1187,8 +1227,10 @@
         <button class="bili-fix-btn bili-fix-btn-small" data-action="export-diag">导出诊断日志</button>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="copy-diag">复制诊断日志</button>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-diag">清空诊断日志</button>
+        <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-cache">清空本页缓存</button>
       </div>
       <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。提前加载时长设置缓冲目标下限（10–120 秒，默认 20 秒），只抬高低于该值的目标，不降低更大的目标。</div>
+      <div class="bili-fix-hint">分片缓存保存在当前页面的浏览器磁盘存储里（IndexedDB）：只在本页内回退/拖动时命中，刷新或关闭页面后失效并自动清理，未及清理的残留会在下次打开 B 站页面时清扫；不会保存成普通的视频文件。</div>
     `;
     panel.addEventListener('click', (event) => {
       const action = event.target && event.target.getAttribute && event.target.getAttribute('data-action');
@@ -1199,6 +1241,11 @@
       else if (action === 'export-diag') exportDiagnostics();
       else if (action === 'copy-diag') copyDiagnostics();
       else if (action === 'clear-diag') clearDiagnostics();
+      else if (action === 'clear-cache') {
+        clearSegmentCache('manual').then(function () {
+          showStatus('已清空本页缓存', 'ok', 3000);
+        });
+      }
     });
     mountOverlay(panel);
     state.ui.panel = panel;
@@ -1212,6 +1259,8 @@
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
     const bufferAhead = $('bili-fix-buffer-ahead');
+    const segmentCache = $('bili-fix-segment-cache');
+    const cacheLimit = $('bili-fix-cache-limit');
     const waitTimeout = $('bili-fix-wait-timeout');
     const disableJump = $('bili-fix-disable-jump');
     const autoPause = $('bili-fix-auto-pause');
@@ -1221,6 +1270,8 @@
     if (maxRetries) maxRetries.value = config.maxRetries;
     if (retryInterval) retryInterval.value = config.retryInterval;
     if (bufferAhead) bufferAhead.value = config.minBufferAhead;
+    if (segmentCache) segmentCache.checked = config.segmentCache !== false;
+    if (cacheLimit) cacheLimit.value = config.segmentCacheLimitMB;
     if (waitTimeout) waitTimeout.value = config.waitTimeout;
     if (disableJump) disableJump.checked = !!config.disableJumpGaps;
     if (autoPause) autoPause.checked = !!config.autoPauseOnGap;
@@ -1235,10 +1286,14 @@
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
     const bufferAhead = $('bili-fix-buffer-ahead');
+    const segmentCache = $('bili-fix-segment-cache');
+    const cacheLimit = $('bili-fix-cache-limit');
     const waitTimeout = $('bili-fix-wait-timeout');
     config.maxRetries = clamp(parseInt(maxRetries && maxRetries.value, 10) || DEFAULTS.maxRetries, 1, 100);
     config.retryInterval = clamp(parseInt(retryInterval && retryInterval.value, 10) || DEFAULTS.retryInterval, 200, 10000);
     config.minBufferAhead = clamp(parseInt(bufferAhead && bufferAhead.value, 10) || DEFAULTS.minBufferAhead, 10, 120);
+    config.segmentCache = !!($('bili-fix-segment-cache') && $('bili-fix-segment-cache').checked);
+    config.segmentCacheLimitMB = clamp(parseInt(cacheLimit && cacheLimit.value, 10) || DEFAULTS.segmentCacheLimitMB, 32, 4096);
     config.waitTimeout = clamp(parseInt(waitTimeout && waitTimeout.value, 10) || DEFAULTS.waitTimeout, 5, 120);
     config.disableJumpGaps = !!($('bili-fix-disable-jump') && $('bili-fix-disable-jump').checked);
     config.autoPauseOnGap = !!($('bili-fix-auto-pause') && $('bili-fix-auto-pause').checked);
@@ -1250,10 +1305,18 @@
     state.runtimeMaxRetries = config.maxRetries;
     saveConfig();
     applyCoreSettings();
+    syncSegmentCacheConfig();
     updateBarVisibility();
     syncPanelFromConfig();
     closeSettings();
-    diag('config', 'saved', { diagnostics: diagState.enabled, maxRetries: config.maxRetries, retryInterval: config.retryInterval, minBufferAhead: config.minBufferAhead });
+    diag('config', 'saved', {
+      diagnostics: diagState.enabled,
+      maxRetries: config.maxRetries,
+      retryInterval: config.retryInterval,
+      minBufferAhead: config.minBufferAhead,
+      segmentCache: config.segmentCache,
+      segmentCacheLimitMB: config.segmentCacheLimitMB,
+    });
     diagFlush();
     showStatus('设置已保存', 'ok', 3000);
     log('设置已保存', config);
@@ -1265,6 +1328,7 @@
     diagState.enabled = config.diagnostics !== false;
     saveConfig();
     applyCoreSettings();
+    syncSegmentCacheConfig();
     updateBarVisibility();
     syncPanelFromConfig();
     showStatus('已恢复默认设置', 'ok', 3000);
@@ -1662,34 +1726,26 @@
     if (state.sourceReloadBusy) return;
 
     // 第一次重试也失败（播放器准备第 2 次重试）后，不弹窗，直接自动换源。
+    // 自动换源改为轻量换源（重新取播放地址后 core.updateSource），不再重建内核；
     // 换源会重置全部重试计数；同一分片换源后重新累计，再次达到上限才弹窗。
     const autoReloadAfter = Math.min(2, Math.max(1, effectiveMaxRetries()));
     if (effective && !record.autoReloaded && record.count >= autoReloadAfter) {
-      const player = getPlayer();
-      if (player && typeof player.reloadAccess === 'function') {
-        const reloadedRecently = state.sourceReloadAt && now - state.sourceReloadAt < 30000;
-        if (reloadedRecently) {
-          // 刚刚已经换过源，当前这批重试本来就属于“换源后”，继续累计到上限再弹窗。
-          record.autoReloaded = true;
-        } else {
-          if (triggerSourceReload('分片重试失败，自动换源', false)) {
-            record.autoReloaded = true;
-            record.count = 0;
-            record.lastEffectiveAt = 0;
-            state.retryRecords.set(identity, record);
-            diag('script', 'auto-source-reload', { id: identity, count: autoReloadAfter, reason: 'retry-failed' });
-            return;
-          }
-          // 自动换源没能启动（例如暂时没有可用的 video），保持未换源状态，
-          // 后续有效重试会继续尝试；换源前不弹重试上限弹窗。
-        }
+      // 先标记“自动换源决策已做”，避免轻量换源失败后对同一分片反复发起；
+      // 失败后继续累计重试，达到上限再弹重试弹窗。
+      record.autoReloaded = true;
+      const reloadedRecently = state.sourceReloadAt && now - state.sourceReloadAt < 30000;
+      if (!reloadedRecently && triggerLightSourceReload('分片重试失败，自动换源')) {
+        record.count = 0;
+        record.lastEffectiveAt = 0;
+        state.retryRecords.set(identity, record);
+        diag('script', 'auto-source-reload', { id: identity, count: autoReloadAfter, reason: 'retry-failed', mode: 'light' });
+        return;
       }
     }
 
-    const playerNow = getPlayer();
-    const canReload = !!(playerNow && typeof playerNow.reloadAccess === 'function');
-    // 正常路径必须换源后达到上限才弹窗；播放器不支持换源时退回旧规则，避免永远没有提示。
-    if ((record.autoReloaded || !canReload) && record.count >= effectiveMaxRetries() &&
+    // 正常路径必须自动换源决策完成后再达到上限才弹窗；轻量换源不可用或失败时
+    // 也会走到这里，避免永远没有提示。
+    if (record.autoReloaded && record.count >= effectiveMaxRetries() &&
         !state.retryDialogKeys.has(identity)) {
       state.retryDialogKeys.add(identity);
       showRetryDialog(event, record.count, identity);
@@ -1790,6 +1846,597 @@
   }
 
   /* =========================================================================
+   * 本页分片缓存（IndexedDB）
+   * -------------------------------------------------------------------------
+   * 已下载的 .m4s 成功响应在本页内额外复制一份到 IndexedDB。播放器后退或
+   * 拖动时再次请求同一分片（CDN 域名/签名变化不影响），就把缓存的响应
+   * 交回 XHR，避免重新下载。缓存只在当前页面会话有效：刷新、关闭时清理，
+   * 残留或崩溃留下的数据由下次 B 站页面初始化时按会话清扫。
+   * 这里存的是浏览器管理的磁盘数据，不是 MSE 的内存 SourceBuffer；回退后
+   * 播放器仍要 appendBuffer，只是省掉了网络等待。
+   * ======================================================================= */
+
+  function segmentCacheLimitBytes() {
+    return clamp(parseInt(config.segmentCacheLimitMB, 10) || DEFAULTS.segmentCacheLimitMB, 32, 4096) * 1024 * 1024;
+  }
+
+  function makeSegmentCacheSessionId() {
+    try {
+      const buf = new Uint32Array(2);
+      pageWindow.crypto.getRandomValues(buf);
+      return 's' + Date.now().toString(36) + '-' + buf[0].toString(36) + buf[1].toString(36);
+    } catch (err) {
+      return 's' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
+  function getCacheScope() {
+    let bvid = '';
+    try {
+      const player = getPlayer();
+      const manifest = player && typeof player.getManifest === 'function' ? player.getManifest() : null;
+      if (manifest && manifest.bvid) bvid = String(manifest.bvid);
+    } catch (err) {}
+    if (!bvid) {
+      const m = /\/video\/(BV[0-9A-Za-z]+)/i.exec(String(pageWindow.location.pathname || ''));
+      if (m) bvid = m[1];
+    }
+    let part = '';
+    try {
+      part = new pageWindow.URLSearchParams(pageWindow.location.search).get('p') || '';
+    } catch (err) {}
+    const base = bvid || String(pageWindow.location.pathname || '');
+    return part ? base + '#' + part : base;
+  }
+
+  function segmentCacheIsActive() {
+    return config.segmentCache !== false && segmentCacheState.enabled && !!segmentCacheState.sessionId && !!segmentCacheState.db;
+  }
+
+  function segmentCacheKeyFor(identity) {
+    if (!identity || !segmentCacheState.sessionId) return '';
+    return segmentCacheState.sessionId + '|' + identity;
+  }
+
+  function segmentCacheRequest(req) {
+    return new Promise(function (resolve, reject) {
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error('IndexedDB 请求失败')); };
+    });
+  }
+
+  function segmentCacheTxDone(tx) {
+    return new Promise(function (resolve, reject) {
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error || new Error('IndexedDB 事务失败')); };
+      tx.onabort = function () { reject(tx.error || new Error('IndexedDB 事务中止')); };
+    });
+  }
+
+  function openSegmentCacheDb() {
+    return new Promise(function (resolve, reject) {
+      let req;
+      try {
+        req = pageWindow.indexedDB.open(SEGMENT_CACHE_DB_NAME, SEGMENT_CACHE_DB_VERSION);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      req.onupgradeneeded = function () {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(SEGMENT_CACHE_STORE)) {
+          const store = db.createObjectStore(SEGMENT_CACHE_STORE, { keyPath: 'key' });
+          store.createIndex('sessionId', 'sessionId', { unique: false });
+          store.createIndex('scope', 'scope', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(SEGMENT_CACHE_SESSIONS_STORE)) {
+          db.createObjectStore(SEGMENT_CACHE_SESSIONS_STORE, { keyPath: 'sessionId' });
+        }
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error('打开 IndexedDB 失败')); };
+      req.onblocked = function () { reject(new Error('打开 IndexedDB 被阻塞')); };
+    });
+  }
+
+  function putSegmentCacheSessionMeta() {
+    if (!segmentCacheState.db || !segmentCacheState.sessionId) return Promise.resolve();
+    const tx = segmentCacheState.db.transaction(SEGMENT_CACHE_SESSIONS_STORE, 'readwrite');
+    tx.objectStore(SEGMENT_CACHE_SESSIONS_STORE).put({
+      sessionId: segmentCacheState.sessionId,
+      ts: Date.now(),
+      scope: segmentCacheState.scope || getCacheScope(),
+    });
+    return segmentCacheTxDone(tx);
+  }
+
+  function getAllSegmentCacheSessionMetas() {
+    if (!segmentCacheState.db) return Promise.resolve([]);
+    const tx = segmentCacheState.db.transaction(SEGMENT_CACHE_SESSIONS_STORE, 'readonly');
+    return segmentCacheRequest(tx.objectStore(SEGMENT_CACHE_SESSIONS_STORE).getAll());
+  }
+
+  function deleteSegmentCacheRecords(sessionId, deleteMeta) {
+    if (!segmentCacheState.db || !sessionId) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        const names = [SEGMENT_CACHE_STORE, SEGMENT_CACHE_SESSIONS_STORE];
+        const tx = segmentCacheState.db.transaction(names, 'readwrite');
+        const store = tx.objectStore(SEGMENT_CACHE_STORE);
+        const index = store.index('sessionId');
+        const cursorReq = index.openCursor(pageWindow.IDBKeyRange.only(sessionId));
+        cursorReq.onsuccess = function () {
+          const cursor = cursorReq.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+        if (deleteMeta) tx.objectStore(SEGMENT_CACHE_SESSIONS_STORE).delete(sessionId);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { resolve(); };
+        tx.onabort = function () { resolve(); };
+      } catch (err) {
+        resolve();
+      }
+    });
+  }
+
+  function deleteSegmentCacheSession(sessionId) {
+    return deleteSegmentCacheRecords(sessionId, true);
+  }
+
+  function deleteSegmentCacheSegments(sessionId) {
+    return deleteSegmentCacheRecords(sessionId, false);
+  }
+
+  function segmentCacheGetRecord(key) {
+    if (!segmentCacheState.db) return Promise.resolve(null);
+    return new Promise(function (resolve, reject) {
+      try {
+        const tx = segmentCacheState.db.transaction(SEGMENT_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(SEGMENT_CACHE_STORE).get(key);
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { reject(req.error || new Error('读取缓存失败')); };
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function segmentCachePutRecord(record) {
+    return new Promise(function (resolve, reject) {
+      try {
+        const tx = segmentCacheState.db.transaction(SEGMENT_CACHE_STORE, 'readwrite');
+        tx.objectStore(SEGMENT_CACHE_STORE).put(record);
+        const done = segmentCacheTxDone(tx);
+        done.then(resolve, reject);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function segmentCacheDeleteKeys(keys) {
+    if (!segmentCacheState.db || !keys || !keys.length) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        const tx = segmentCacheState.db.transaction(SEGMENT_CACHE_STORE, 'readwrite');
+        const store = tx.objectStore(SEGMENT_CACHE_STORE);
+        for (let i = 0; i < keys.length; i++) store.delete(keys[i]);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { resolve(); };
+        tx.onabort = function () { resolve(); };
+      } catch (err) {
+        resolve();
+      }
+    });
+  }
+
+  function holdSegmentCacheLock(sessionId) {
+    try {
+      const locks = pageWindow.navigator && pageWindow.navigator.locks;
+      if (!locks || typeof locks.request !== 'function') return;
+      locks.request(SEGMENT_CACHE_LOCK_PREFIX + sessionId, { mode: 'exclusive' }, function () {
+        // 返回一个永不结束的 Promise：页面关闭时浏览器会自动释放锁。
+        return new Promise(function () {});
+      }).catch(function () {});
+    } catch (err) {}
+  }
+
+  async function activeSegmentCacheSessions() {
+    const active = new Set([segmentCacheState.sessionId]);
+    try {
+      const locks = pageWindow.navigator && pageWindow.navigator.locks;
+      if (locks && typeof locks.query === 'function') {
+        const snapshot = await locks.query();
+        const lists = [snapshot.held || [], snapshot.pending || []];
+        for (let i = 0; i < lists.length; i++) {
+          for (let j = 0; j < lists[i].length; j++) {
+            const name = String(lists[i][j] && lists[i][j].name || '');
+            if (name.indexOf(SEGMENT_CACHE_LOCK_PREFIX) === 0) {
+              active.add(name.slice(SEGMENT_CACHE_LOCK_PREFIX.length));
+            }
+          }
+        }
+      }
+    } catch (err) {}
+    return active;
+  }
+
+  async function sweepInactiveSegmentCaches() {
+    if (!segmentCacheState.db) return;
+    let metas = [];
+    try { metas = await getAllSegmentCacheSessionMetas(); } catch (err) { return; }
+    if (!metas || !metas.length) return;
+    const active = await activeSegmentCacheSessions();
+    let removed = 0;
+    for (let i = 0; i < metas.length; i++) {
+      const meta = metas[i];
+      if (!meta || !meta.sessionId) continue;
+      if (active.has(meta.sessionId)) continue;
+      await deleteSegmentCacheSession(meta.sessionId);
+      removed += 1;
+    }
+    if (removed > 0) diag('cache', 'sweep', { sessions: removed });
+  }
+
+  function clearSegmentCacheMemory() {
+    segmentCacheState.index.clear();
+    segmentCacheState.totalBytes = 0;
+  }
+
+  async function startSegmentCache() {
+    if (segmentCacheState.enabled || segmentCacheState.starting) return;
+    if (config.segmentCache === false) return;
+    if (!pageWindow.indexedDB || !pageWindow.IDBKeyRange) {
+      segmentCacheState.supported = false;
+      return;
+    }
+    segmentCacheState.starting = true;
+    const gen = segmentCacheState.generation;
+    try {
+      if (!segmentCacheState.sessionId) {
+        let prev = '';
+        try { prev = pageWindow.sessionStorage.getItem(SEGMENT_CACHE_SESSION_STORAGE_KEY) || ''; } catch (err) {}
+        segmentCacheState.sessionId = makeSegmentCacheSessionId();
+        segmentCacheState.previousSessionId = prev && prev !== segmentCacheState.sessionId ? prev : '';
+        try { pageWindow.sessionStorage.setItem(SEGMENT_CACHE_SESSION_STORAGE_KEY, segmentCacheState.sessionId); } catch (err) {}
+        holdSegmentCacheLock(segmentCacheState.sessionId);
+      }
+      if (!segmentCacheState.db) segmentCacheState.db = await openSegmentCacheDb();
+      if (gen !== segmentCacheState.generation || config.segmentCache === false) {
+        segmentCacheState.starting = false;
+        return;
+      }
+      segmentCacheState.supported = true;
+      segmentCacheState.scope = getCacheScope();
+      await putSegmentCacheSessionMeta();
+      if (gen !== segmentCacheState.generation || config.segmentCache === false) {
+        segmentCacheState.starting = false;
+        return;
+      }
+      if (segmentCacheState.previousSessionId) {
+        const old = segmentCacheState.previousSessionId;
+        segmentCacheState.previousSessionId = '';
+        // sessionStorage 在同源 window.open 新标签时可能被复制，如果旧会话还持有
+        // 活跃锁（另一个标签仍开着），不能把别人的缓存删掉，交给下面的清扫判断。
+        const activeNow = await activeSegmentCacheSessions();
+        if (!activeNow.has(old)) await deleteSegmentCacheSession(old);
+      }
+      await sweepInactiveSegmentCaches();
+      if (gen !== segmentCacheState.generation || config.segmentCache === false) {
+        segmentCacheState.starting = false;
+        return;
+      }
+      segmentCacheState.starting = false;
+      segmentCacheState.enabled = true;
+      diag('cache', 'ready', {
+        scope: segmentCacheState.scope,
+        limitMB: Math.round(segmentCacheLimitBytes() / 1048576),
+      });
+    } catch (err) {
+      if (gen === segmentCacheState.generation) {
+        segmentCacheState.starting = false;
+        segmentCacheState.enabled = false;
+        segmentCacheState.lastError = diagText(err && err.message || err, 160);
+        diag('cache', 'error', { phase: 'init', err: segmentCacheState.lastError });
+      }
+    }
+  }
+
+  function initSegmentCache() {
+    if (segmentCacheState.initialized) return;
+    segmentCacheState.initialized = true;
+    if (config.segmentCache !== false) startSegmentCache();
+  }
+
+  function stopSegmentCache(reason) {
+    const count = segmentCacheState.index.size;
+    const sessionId = segmentCacheState.sessionId;
+    segmentCacheState.enabled = false;
+    segmentCacheState.starting = false;
+    segmentCacheState.generation += 1;
+    clearSegmentCacheMemory();
+    if (segmentCacheState.db && sessionId) deleteSegmentCacheSession(sessionId);
+    diag('cache', 'clear', { reason: reason || 'stop', count: count });
+  }
+
+  async function clearSegmentCache(reason) {
+    const count = segmentCacheState.index.size;
+    segmentCacheState.generation += 1;
+    clearSegmentCacheMemory();
+    if (segmentCacheState.db && segmentCacheState.sessionId) {
+      await deleteSegmentCacheSegments(segmentCacheState.sessionId);
+      if (segmentCacheState.enabled && config.segmentCache !== false) {
+        putSegmentCacheSessionMeta().catch(function () {});
+      }
+    }
+    diag('cache', 'clear', { reason: reason || 'manual', count: count });
+  }
+
+  function cleanupSegmentCacheOnUnload() {
+    const sessionId = segmentCacheState.sessionId;
+    if (!sessionId) return;
+    const count = segmentCacheState.index.size;
+    segmentCacheState.enabled = false;
+    segmentCacheState.starting = false;
+    segmentCacheState.generation += 1;
+    clearSegmentCacheMemory();
+    diag('cache', 'clear', { reason: 'pagehide', count: count });
+    if (segmentCacheState.db) deleteSegmentCacheSession(sessionId);
+    try {
+      if (pageWindow.sessionStorage.getItem(SEGMENT_CACHE_SESSION_STORAGE_KEY) === sessionId) {
+        pageWindow.sessionStorage.removeItem(SEGMENT_CACHE_SESSION_STORAGE_KEY);
+      }
+    } catch (err) {}
+  }
+
+  function syncSegmentCacheConfig() {
+    if (config.segmentCache !== false) {
+      if (!segmentCacheState.enabled && !segmentCacheState.starting) {
+        startSegmentCache();
+      } else if (segmentCacheState.enabled) {
+        enforceSegmentCacheLimit();
+      }
+    } else if (segmentCacheState.enabled || segmentCacheState.starting) {
+      stopSegmentCache('config');
+    }
+  }
+
+  async function evictSegmentCacheUntil(limitBytes) {
+    if (!segmentCacheState.db) return;
+    let guard = 0;
+    while (segmentCacheState.totalBytes > limitBytes && guard < 1000) {
+      guard += 1;
+      let oldestKey = null;
+      let oldestTs = Infinity;
+      let victim = null;
+      for (const [key, entry] of segmentCacheState.index) {
+        if (entry.pending || !entry.size) continue;
+        if (entry.ts < oldestTs) {
+          oldestTs = entry.ts;
+          oldestKey = key;
+          victim = entry;
+        }
+      }
+      if (!oldestKey) break;
+      segmentCacheState.index.delete(oldestKey);
+      segmentCacheState.totalBytes = Math.max(0, segmentCacheState.totalBytes - victim.size);
+      await segmentCacheDeleteKeys([oldestKey]);
+      diag('cache', 'evict', {
+        bytes: victim.size,
+        totalBytes: segmentCacheState.totalBytes,
+        count: segmentCacheState.index.size,
+      });
+    }
+  }
+
+  async function enforceSegmentCacheLimit() {
+    if (!segmentCacheState.enabled) return;
+    await evictSegmentCacheUntil(segmentCacheLimitBytes());
+  }
+
+  function checkSegmentCacheScope() {
+    if (!segmentCacheState.enabled || !segmentCacheState.initialized) return;
+    const scope = getCacheScope();
+    if (!scope) return;
+    if (!segmentCacheState.scope) {
+      segmentCacheState.scope = scope;
+      return;
+    }
+    if (scope !== segmentCacheState.scope) {
+      const old = segmentCacheState.scope;
+      segmentCacheState.scope = scope;
+      diag('cache', 'scope-change', { from: old, to: scope });
+      clearSegmentCache('scope-change').then(function () {
+        if (segmentCacheState.enabled && config.segmentCache !== false) {
+          putSegmentCacheSessionMeta().catch(function () {});
+        }
+      });
+    }
+  }
+
+  function queueSegmentCacheStore(key, identity, bytes, meta) {
+    if (!segmentCacheIsActive() || !key || !bytes || !bytes.byteLength) return;
+    if (segmentCacheState.index.has(key)) return;
+    const size = bytes.byteLength;
+    if (size > segmentCacheLimitBytes()) return;
+    const gen = segmentCacheState.generation;
+    const sessionId = segmentCacheState.sessionId;
+    const scope = segmentCacheState.scope || getCacheScope();
+    const record = {
+      key: key,
+      sessionId: sessionId,
+      scope: scope,
+      identity: identity || '',
+      status: Number(meta && meta.status) || 206,
+      statusText: (meta && meta.statusText) || '',
+      headers: (meta && meta.headers) || {},
+      bytes: bytes,
+      size: size,
+      ts: Date.now(),
+    };
+    const entry = { size: size, ts: Date.now(), scope: scope, pending: true };
+    segmentCacheState.index.set(key, entry);
+    segmentCacheState.totalBytes += size;
+    const pending = (async function () {
+      try {
+        await evictSegmentCacheUntil(segmentCacheLimitBytes());
+        if (gen !== segmentCacheState.generation || !segmentCacheIsActive() || sessionId !== segmentCacheState.sessionId) {
+          throw new Error('缓存会话已变化');
+        }
+        await segmentCachePutRecord(record);
+        if (gen !== segmentCacheState.generation || !segmentCacheIsActive() || sessionId !== segmentCacheState.sessionId) {
+          await segmentCacheDeleteKeys([key]);
+          return;
+        }
+        entry.pending = null;
+        entry.ts = Date.now();
+        await evictSegmentCacheUntil(segmentCacheLimitBytes());
+        if (segmentCacheState.index.get(key) === entry) {
+          diag('cache', 'store', {
+            id: identity || '',
+            bytes: size,
+            totalBytes: segmentCacheState.totalBytes,
+            count: segmentCacheState.index.size,
+          });
+        }
+      } catch (err) {
+        if (segmentCacheState.index.get(key) === entry) {
+          segmentCacheState.index.delete(key);
+          segmentCacheState.totalBytes = Math.max(0, segmentCacheState.totalBytes - size);
+        }
+        if (gen === segmentCacheState.generation) {
+          diag('cache', 'error', { phase: 'store', err: diagText(err && err.message || err, 120) });
+        }
+      }
+    })();
+    entry.pending = pending;
+  }
+
+  function maybeStoreFragmentInCache(xhr, st) {
+    if (!segmentCacheIsActive() || !st || st.cacheHit || !st.cacheKey) return;
+    if (String(st.method || 'GET').toUpperCase() !== 'GET') return;
+    const status = Number(xhr.status);
+    if (status !== 200 && status !== 206) return;
+    try {
+      if (xhr.responseType !== 'arraybuffer') return;
+      const resp = xhr.response;
+      if (!resp || typeof resp.byteLength !== 'number' || typeof resp.slice !== 'function') return;
+      const bytes = resp.slice(0);
+      if (!bytes.byteLength) return;
+      const headers = {};
+      const names = ['content-type', 'content-range', 'content-length', 'accept-ranges'];
+      for (let i = 0; i < names.length; i++) {
+        try {
+          const value = xhr.getResponseHeader(names[i]);
+          if (value != null && value !== '') headers[names[i]] = String(value);
+        } catch (err) {}
+      }
+      queueSegmentCacheStore(st.cacheKey, st.identity, bytes, {
+        status: status,
+        statusText: xhr.statusText || '',
+        headers: headers,
+      });
+    } catch (err) {
+      diag('cache', 'error', { phase: 'capture', err: diagText(err && err.message || err, 120) });
+    }
+  }
+
+  function recordSyntheticXhrProp(xhr, name) {
+    try {
+      if (!xhr.__biliFixSyntheticProps) xhr.__biliFixSyntheticProps = [];
+      if (xhr.__biliFixSyntheticProps.indexOf(name) < 0) xhr.__biliFixSyntheticProps.push(name);
+    } catch (err) {}
+  }
+
+  function restoreSyntheticXhr(xhr) {
+    const props = xhr && xhr.__biliFixSyntheticProps;
+    if (!props) return;
+    for (let i = 0; i < props.length; i++) {
+      try { delete xhr[props[i]]; } catch (err) {}
+    }
+    try { xhr.__biliFixSyntheticProps = null; } catch (err) {}
+  }
+
+  function defineSyntheticXhrGetter(xhr, name, getter) {
+    try {
+      Object.defineProperty(xhr, name, { configurable: true, get: getter });
+      recordSyntheticXhrProp(xhr, name);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function defineSyntheticXhrValue(xhr, name, value) {
+    try {
+      Object.defineProperty(xhr, name, { configurable: true, writable: true, value: value });
+      recordSyntheticXhrProp(xhr, name);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function applyCachedSegmentResponse(xhr, st, requestUrl, record, now) {
+    const bytes = record && record.bytes;
+    if (!bytes || !bytes.byteLength) throw new Error('缓存内容为空');
+    const headers = {};
+    const source = record.headers || {};
+    for (const name of Object.keys(source)) {
+      headers[String(name).toLowerCase()] = String(source[name] == null ? '' : source[name]);
+    }
+    if (!headers['content-type']) headers['content-type'] = 'application/octet-stream';
+    if (!headers['content-length']) headers['content-length'] = String(bytes.byteLength);
+    const status = Number(record.status) || 206;
+    let absoluteUrl = String(requestUrl || '');
+    try { absoluteUrl = new pageWindow.URL(absoluteUrl, pageDocument.baseURI).href; } catch (err) {}
+    const ok = defineSyntheticXhrGetter(xhr, 'readyState', function () { return 4; }) &&
+      defineSyntheticXhrGetter(xhr, 'status', function () { return status; }) &&
+      defineSyntheticXhrGetter(xhr, 'statusText', function () { return record.statusText || 'Partial Content'; }) &&
+      defineSyntheticXhrGetter(xhr, 'responseURL', function () { return absoluteUrl; }) &&
+      defineSyntheticXhrGetter(xhr, 'response', function () { return bytes; });
+    if (!ok) throw new Error('无法模拟缓存响应属性');
+    const getHeader = function (name) {
+      const key = String(name == null ? '' : name).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(headers, key) ? headers[key] : null;
+    };
+    const getAll = function () {
+      return Object.keys(headers).map(function (name) { return name + ': ' + headers[name]; }).join('\r\n') + '\r\n';
+    };
+    if (!defineSyntheticXhrValue(xhr, 'getResponseHeader', getHeader) ||
+        !defineSyntheticXhrValue(xhr, 'getAllResponseHeaders', getAll)) {
+      throw new Error('无法模拟缓存响应头');
+    }
+    st.cacheHit = true;
+    st.sentAt = now || Date.now();
+    let total = 0;
+    const rangeMatch = /\/(\d+)\s*$/.exec(headers['content-range'] || '');
+    if (rangeMatch) total = parseInt(rangeMatch[1], 10) || 0;
+    const EventCtor = pageWindow.ProgressEvent || pageWindow.Event;
+    const fire = function (type) {
+      let ev = null;
+      if (type === 'readystatechange') {
+        try { ev = new pageWindow.Event(type); } catch (err) {}
+      } else {
+        try {
+          ev = new EventCtor(type, { lengthComputable: total > 0, loaded: bytes.byteLength, total: total });
+        } catch (err) {
+          try { ev = new pageWindow.Event(type); } catch (err2) {}
+        }
+      }
+      if (ev) {
+        try { xhr.dispatchEvent(ev); } catch (err) {}
+      }
+    };
+    fire('readystatechange');
+    fire('load');
+    fire('loadend');
+  }
+
+  /* =========================================================================
    * XHR 分片重试间隔
    * -------------------------------------------------------------------------
    * dash.js 的 HTTPLoader 在部分错误分支（4xx/6xx、连接快速失败）里会把
@@ -1875,6 +2522,7 @@
           state.retrySendAt.delete(st.identity);
           state.retryDialogKeys.delete(st.identity);
           if (st.identity) state.retryRecords.delete(st.identity);
+          maybeStoreFragmentInCache(xhr, st);
           return;
         }
         if (xhr.status === 403 || xhr.status === 404) {
@@ -1987,7 +2635,70 @@
       xhr.onloadend = wrappedEnd;
     }
 
+    function kickNetworkSend(xhr, st, body, now) {
+      const nextAllowed = state.retrySendAt.get(st.identity) || 0;
+      diag('xhr', 'send', {
+        rid: st.rid,
+        id: st.identity,
+        u: diagUrl(st.url),
+        r: st.range,
+        wait: nextAllowed > now ? Math.round(nextAllowed - now) : 0,
+      });
+      if (now < nextAllowed) {
+        if (st.delayTimer) clearTimeout(st.delayTimer);
+        st.delayTimer = setTimeout(function () {
+          st.delayTimer = null;
+          if (st.aborted) return;
+          try {
+            st.sentAt = Date.now();
+            diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: st.sentAt - now });
+            originalSend.call(xhr, body);
+          } catch (err) {
+            warn('延迟重试发送失败', err);
+          }
+        }, nextAllowed - now);
+        return;
+      }
+      st.sentAt = Date.now();
+      diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: 0 });
+      return originalSend.call(xhr, body);
+    }
+
+    function deliverCachedFragment(xhr, st, url, body, now, entry) {
+      const rid = st.rid;
+      (async function () {
+        try {
+          if (entry.pending) await entry.pending;
+          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
+          if (!segmentCacheIsActive()) throw new Error('缓存已停用');
+          const record = await segmentCacheGetRecord(st.cacheKey);
+          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
+          if (!record || !record.bytes) throw new Error('缓存记录不存在');
+          entry.ts = Date.now();
+          diag('cache', 'hit', {
+            rid: rid,
+            id: st.identity,
+            bytes: record.bytes.byteLength || 0,
+            totalBytes: segmentCacheState.totalBytes,
+            count: segmentCacheState.index.size,
+          });
+          applyCachedSegmentResponse(xhr, st, url, record, now);
+        } catch (err) {
+          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
+          restoreSyntheticXhr(xhr);
+          st.cacheHit = false;
+          diag('cache', 'replay-fail', {
+            rid: rid,
+            id: st.identity,
+            err: diagText(err && err.message || err, 120),
+          });
+          kickNetworkSend(xhr, st, body, Date.now());
+        }
+      })();
+    }
+
     proto.open = function (method, url) {
+      restoreSyntheticXhr(this);
       const st = this.__biliFixReq || (this.__biliFixReq = {});
       clearDelay(this);
       st.method = method;
@@ -1997,6 +2708,8 @@
       st.aborted = false;
       st.isFragment = false;
       st.identity = '';
+      st.cacheKey = '';
+      st.cacheHit = false;
       return originalOpen.apply(this, arguments);
     };
 
@@ -2033,33 +2746,27 @@
       const now = Date.now();
       st.rid = ++diagState.requestSeq;
       st.sentAt = 0;
-      const nextAllowed = state.retrySendAt.get(st.identity) || 0;
-      diag('xhr', 'send', {
-        rid: st.rid,
-        id: st.identity,
-        u: diagUrl(url),
-        r: st.range,
-        wait: nextAllowed > now ? Math.round(nextAllowed - now) : 0,
-      });
-      if (now < nextAllowed) {
-        if (st.delayTimer) clearTimeout(st.delayTimer);
-        st.delayTimer = setTimeout(function () {
-          st.delayTimer = null;
-          if (st.aborted) return;
-          try {
-            st.sentAt = Date.now();
-            diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: st.sentAt - now });
-            originalSend.call(xhr, body);
-          } catch (err) {
-            warn('延迟重试发送失败', err);
-          }
-        }, nextAllowed - now);
-        return;
+      st.cacheHit = false;
+      st.cacheKey = '';
+      if (segmentCacheIsActive() && String(st.method || 'GET').toUpperCase() === 'GET') {
+        st.cacheKey = segmentCacheKeyFor(st.identity);
       }
-
-      st.sentAt = Date.now();
-      diag('xhr', 'sent', { rid: st.rid, id: st.identity, waited: 0 });
-      return originalSend.apply(xhr, arguments);
+      if (st.cacheKey) {
+        const entry = segmentCacheState.index.get(st.cacheKey);
+        if (entry) {
+          diag('xhr', 'send', {
+            rid: st.rid,
+            id: st.identity,
+            u: diagUrl(url),
+            r: st.range,
+            wait: 0,
+            cache: true,
+          });
+          deliverCachedFragment(xhr, st, url, body, now, entry);
+          return;
+        }
+      }
+      return kickNetworkSend(xhr, st, body, now);
     };
 
     proto.abort = function () {
@@ -2519,7 +3226,173 @@
     }
   }
 
-  // 按 B 站自己的换源逻辑恢复：player.reloadAccess() 内部是
+  // 轻量换源只对普通视频页启用：拿当前视频的 bvid/cid/实际清晰度重新请求
+  // playurl，再把新的 dash 清单交给 core.updateSource()。它只替换流地址，
+  // 不重建内核、不清已有缓冲、不重置播放时间。
+  function isLightReloadSupported() {
+    try {
+      if (String(pageWindow.location.pathname || '').indexOf('/video/') !== 0) return false;
+    } catch (err) {
+      return false;
+    }
+    return !!(getPlayer() && state.core && typeof state.core.updateSource === 'function');
+  }
+
+  function getLightReloadInfo() {
+    const player = getPlayer();
+    if (!player || typeof player.getManifest !== 'function') return null;
+    if (!state.core || typeof state.core.updateSource !== 'function') return null;
+    let manifest = null;
+    try { manifest = player.getManifest(); } catch (err) {}
+    if (!manifest) return null;
+    const bvid = String(manifest.bvid || '');
+    const cid = Number(manifest.cid) || 0;
+    if (!bvid || !cid) return null;
+    let qn = 0;
+    try {
+      if (typeof player.getQuality === 'function') {
+        const q = player.getQuality();
+        if (typeof q === 'number' && isFinite(q) && q > 0) {
+          qn = q;
+        } else if (q && typeof q === 'object') {
+          const candidates = [q.realQ, q.nowQ, q.newQ, q.oldQ];
+          for (let i = 0; i < candidates.length; i++) {
+            const value = Number(candidates[i]);
+            if (isFinite(value) && value > 0) {
+              qn = value;
+              break;
+            }
+          }
+        }
+      }
+    } catch (err) {}
+    if (!qn && state.core && typeof state.core.getQualityFor === 'function') {
+      try {
+        const value = Number(state.core.getQualityFor('video'));
+        if (isFinite(value) && value > 0) qn = value;
+      } catch (err) {}
+    }
+    if (!qn) {
+      try {
+        const info = pageWindow.__playinfo__ && pageWindow.__playinfo__.data;
+        if (info && Number(info.quality) > 0) qn = Number(info.quality);
+      } catch (err) {}
+    }
+    return { bvid: bvid, cid: cid, qn: qn || 32 };
+  }
+
+  function triggerLightSourceReload(reason) {
+    if (state.sourceReloadBusy) return false;
+    const now = Date.now();
+    if (state.sourceReloadAt && now - state.sourceReloadAt < 30000) return false;
+    if (!isLightReloadSupported()) return false;
+    const video = getVideo();
+    const core = state.core;
+    const info = getLightReloadInfo();
+    if (!video || !core || !info) return false;
+    state.sourceReloadAt = now;
+    state.sourceReloadBusy = true;
+    diag('script', 'light-source-reload', {
+      phase: 'start',
+      reason: reason || '',
+      bvid: info.bvid,
+      cid: info.cid,
+      qn: info.qn,
+      ct: diagRound(video.currentTime),
+      paused: !!video.paused,
+    });
+    showStatus((reason || '分片加载失败') + '，正在自动换源…', 'warn', 0);
+    (async function () {
+      let timer = null;
+      let controller = null;
+      try {
+        const fetchFn = pageWindow.fetch || fetch;
+        if (typeof fetchFn !== 'function') throw new Error('当前页面不支持 fetch');
+        const apiUrl = 'https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(info.bvid) +
+          '&cid=' + encodeURIComponent(String(info.cid)) +
+          '&qn=' + encodeURIComponent(String(info.qn)) + '&fnval=4048&fnver=0&fourk=1';
+        const options = { credentials: 'include', method: 'GET' };
+        try {
+          if (pageWindow.AbortController) {
+            controller = new pageWindow.AbortController();
+            options.signal = controller.signal;
+            timer = setTimeout(function () {
+              try { controller.abort(); } catch (err) {}
+            }, 5000);
+          }
+        } catch (err) {}
+        const res = await fetchFn.call(pageWindow, apiUrl, options);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (!res || !res.ok) throw new Error('playurl 请求失败' + (res && res.status ? '（HTTP ' + res.status + '）' : ''));
+        const json = await res.json();
+        if (!json || json.code !== 0) {
+          throw new Error('playurl 返回错误' + (json && json.code != null ? '（code ' + json.code + '）' : ''));
+        }
+        const data = json.data || {};
+        const dash = data.dash;
+        if (!dash || !Array.isArray(dash.video) || !dash.video.length ||
+            !Array.isArray(dash.audio) || !dash.audio.length) {
+          throw new Error('playurl 没有返回可用的 dash 数据');
+        }
+        if (data.cid != null && Number(data.cid) !== Number(info.cid)) {
+          throw new Error('playurl 返回的 cid 不一致');
+        }
+        if (data.bvid && String(data.bvid) !== String(info.bvid)) {
+          throw new Error('playurl 返回的 bvid 不一致');
+        }
+        const currentPlayer = getPlayer();
+        const currentManifest = currentPlayer && typeof currentPlayer.getManifest === 'function'
+          ? currentPlayer.getManifest() : null;
+        if (!currentManifest || String(currentManifest.bvid) !== info.bvid ||
+            Number(currentManifest.cid) !== Number(info.cid)) {
+          throw new Error('当前视频已切换，取消换源');
+        }
+        const t0 = Date.now();
+        await core.updateSource(dash);
+        const dt = Date.now() - t0;
+        state.sourceReloadBusy = false;
+        state.sourceReloadAt = Date.now();
+        state.retrySendAt.clear();
+        state.retryDoneAt.clear();
+        state.retryRecords.clear();
+        state.retryDialogKeys.clear();
+        state.lastUrlExpiredAt = 0;
+        state.expiredHintAt = 0;
+        showStatus('已自动换源，继续播放', 'ok', 3000);
+        diag('script', 'light-source-reload', {
+          phase: 'done',
+          reason: reason || '',
+          bvid: info.bvid,
+          cid: info.cid,
+          qn: info.qn,
+          dt: dt,
+          ct: diagRound(video.currentTime),
+          paused: !!video.paused,
+        });
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        state.sourceReloadBusy = false;
+        state.sourceReloadAt = 0;
+        const errText = diagText(err && (err.message || err.msg) || err, 160);
+        warn('轻量换源失败', err);
+        diag('script', 'light-source-reload', {
+          phase: 'fail',
+          reason: reason || '',
+          bvid: info.bvid,
+          cid: info.cid,
+          qn: info.qn,
+          err: errText,
+        });
+        showStatus('自动换源失败，继续等待重试', 'error', 5000);
+      }
+    })();
+    return true;
+  }
+
+  // 手动换源仍走 B 站自己的重入口：player.reloadAccess() 内部是
   // userStore.reloadAccess → mpdStore.reloadPlayUrl(Reload_Access)，
   // 会重新请求播放地址（拿到新 CDN 链接）。换源会重建内核并清空 buffer，
   // 所以换完必须回到原位置再播，数据才会重新按正常路径进 buffer。
@@ -3242,6 +4115,7 @@
 
   function cleanup() {
     diag('page', 'cleanup', {});
+    cleanupSegmentCacheOnUnload();
     diagFlush();
     stopWatchdog();
     if (state.diagTimer) {
@@ -3288,6 +4162,7 @@
     pageWindow.__biliLoaderFixInjected = true;
 
     diagInit();
+    initSegmentCache();
     registerMenuCommands();
     state.player = getPlayer();
     hookXhrRetry();
@@ -3312,6 +4187,7 @@
       state.player = getPlayer();
       const video = pageDocument.querySelector('video');
       if (video && video !== state.video) bindVideo(video);
+      checkSegmentCacheScope();
     }, 1000);
 
     pageWindow.addEventListener('pagehide', () => clearInterval(videoTimer), { once: true });
@@ -3327,8 +4203,14 @@
       skipGap: () => skipGap(getVideo()),
       retryCurrentFragment,
       triggerSourceReload,
+      triggerLightSourceReload,
+      isLightReloadSupported,
+      getLightReloadInfo,
       getKernel,
       applyCoreSettings,
+      segmentCacheState,
+      clearSegmentCache,
+      syncSegmentCacheConfig,
       effectiveMaxRetries,
       holdRetrySend,
       retryIdentity,
