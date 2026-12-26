@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.4.3
-// @description  阻止 B 站播放器跳过未加载的视频片段，改为暂停等待；保证至少提前 10 秒缓冲后续分片；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
+// @version      1.4.5
+// @description  阻止 B 站播放器跳过未加载的视频片段，改为等待加载且不暂停视频；默认至少提前 20 秒缓冲后续分片（可配置）；分片加载失败自动重试，第一次重试也失败后自动换源，换源后重试达到上限才弹窗询问；支持全屏自动隐藏、运行统计和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -37,28 +37,28 @@
    *      从源头阻止“预判跳段”。
    *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
    *      第一次重试也失败后自动换源；换源后的重试再次达到上限才弹窗询问。
-   *   3. 把播放器的缓冲目标下限固定为 10 秒，保证至少提前 10 秒加载后续分片。
+   *   3. 把播放器的缓冲目标下限设为可配置值（默认 20 秒），保证提前加载后续分片。
    *   4. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
-   *      试图跳过未加载区间，就暂停并等待，而不是让它跳过去。
+   *      试图跳过未加载区间，就拦截这次跳段并等待加载，而不是让它跳过去；
+   *      加载等待期间不暂停视频，由浏览器自然缓冲。
    * ======================================================================= */
 
   const STORAGE_KEY = 'bili_loader_fix_config_v1';
   const STATS_KEY = 'bili_loader_fix_stats_v1';
   const LOG_PREFIX = '[BiliFix]';
-  const SCRIPT_VERSION = '1.4.3';
+  const SCRIPT_VERSION = '1.4.5';
   const DIAG_INDEX_KEY = 'bili_loader_fix_diag_index_v1';
   const DIAG_SESSION_PREFIX = 'bili_loader_fix_diag_s_';
   const DIAG_SCHEMA = 1;
   const DIAG_MAX_EVENTS = 2500;    // 单个会话保留的事件数，超出时优先丢最早的高频采样
   const DIAG_MAX_SESSIONS = 3;     // localStorage 保留最近几次页面会话，刷新后可对比
   const DIAG_SAMPLE_INTERVAL = 5000; // 定期健康采样间隔（毫秒）
-  const MIN_BUFFER_AHEAD = 10;     // 保证至少提前 10 秒加载后续分片，避免缓冲见底才开始补数据
-
   const DEFAULTS = Object.freeze({
     maxRetries: 10,          // 分片最大重试次数
     retryInterval: 1000,     // 重试基础间隔（毫秒）
+    minBufferAhead: 20,      // 缓冲目标下限（秒，10–120），提前加载后续分片
     disableJumpGaps: true,   // 关闭 dash.js 的 jumpGaps（预判跳段）
-    autoPauseOnGap: true,    // 检测到跳段时自动暂停等待
+    autoPauseOnGap: true,    // 检测到跳段/缓冲空洞时拦截并进入等待（不暂停视频；键名沿用旧名）
     waitTimeout: 15,         // 等待加载超时（秒）
     showStatus: true,        // 显示右下角状态条
     debug: false,            // 控制台调试日志
@@ -151,6 +151,7 @@
     }
     cfg.maxRetries = clamp(parseInt(cfg.maxRetries, 10) || DEFAULTS.maxRetries, 1, 100);
     cfg.retryInterval = clamp(parseInt(cfg.retryInterval, 10) || DEFAULTS.retryInterval, 200, 10000);
+    cfg.minBufferAhead = clamp(parseInt(cfg.minBufferAhead, 10) || DEFAULTS.minBufferAhead, 10, 120);
     cfg.waitTimeout = clamp(parseInt(cfg.waitTimeout, 10) || DEFAULTS.waitTimeout, 5, 120);
     return cfg;
   }
@@ -188,7 +189,7 @@
   }
 
   function defaultStatusText() {
-    // 状态条只展示重试次数；暂停等待等统计保留在设置面板中。
+    // 状态条只展示重试次数；等待加载等统计保留在设置面板中。
     return '断片守护 · 重试 ' + state.stats.retries;
   }
 
@@ -1161,19 +1162,20 @@
         <span>Bili 断片守护</span>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="close">关闭</button>
       </div>
-      <div class="bili-fix-panel-sub">播放器尝试跳过未加载片段时，暂停并等待。</div>
+      <div class="bili-fix-panel-sub">播放器尝试跳过未加载片段时，拦截跳段并等待加载，不暂停视频。</div>
       <div class="bili-fix-stats">
         <div class="bili-fix-stats-title">运行统计</div>
         <div class="bili-fix-stat-row"><span>触发重试</span><strong id="bili-fix-stat-retries">0</strong></div>
-        <div class="bili-fix-stat-row"><span>暂停等待</span><strong id="bili-fix-stat-waits">0</strong></div>
+        <div class="bili-fix-stat-row"><span>等待加载</span><strong id="bili-fix-stat-waits">0</strong></div>
         <div class="bili-fix-stat-row"><span>拦截跳段</span><strong id="bili-fix-stat-blocked">0</strong></div>
         <button class="bili-fix-btn bili-fix-btn-small bili-fix-reset-stats" data-action="reset-stats">重置计数</button>
       </div>
       <div class="bili-fix-row"><label for="bili-fix-max-retries">最大重试次数</label><input id="bili-fix-max-retries" type="number" min="1" max="100" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-retry-interval">重试间隔（毫秒）</label><input id="bili-fix-retry-interval" type="number" min="200" max="10000" step="100"></div>
+      <div class="bili-fix-row"><label for="bili-fix-buffer-ahead">提前加载时长（秒）</label><input id="bili-fix-buffer-ahead" type="number" min="10" max="120" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-wait-timeout">等待超时（秒）</label><input id="bili-fix-wait-timeout" type="number" min="5" max="120" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-disable-jump">关闭播放器预判跳段</label><input id="bili-fix-disable-jump" type="checkbox"></div>
-      <div class="bili-fix-row"><label for="bili-fix-auto-pause">检测到跳段时自动暂停</label><input id="bili-fix-auto-pause" type="checkbox"></div>
+      <div class="bili-fix-row"><label for="bili-fix-auto-pause">启用跳段检测与等待</label><input id="bili-fix-auto-pause" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-show-status">显示右下角状态条</label><input id="bili-fix-show-status" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-debug">调试日志</label><input id="bili-fix-debug" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-diagnostics">记录诊断埋点</label><input id="bili-fix-diagnostics" type="checkbox"></div>
@@ -1186,7 +1188,7 @@
         <button class="bili-fix-btn bili-fix-btn-small" data-action="copy-diag">复制诊断日志</button>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-diag">清空诊断日志</button>
       </div>
-      <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。</div>
+      <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。提前加载时长设置缓冲目标下限（10–120 秒，默认 20 秒），只抬高低于该值的目标，不降低更大的目标。</div>
     `;
     panel.addEventListener('click', (event) => {
       const action = event.target && event.target.getAttribute && event.target.getAttribute('data-action');
@@ -1209,6 +1211,7 @@
     const $ = (id) => state.ui.panel.querySelector('#' + id);
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
+    const bufferAhead = $('bili-fix-buffer-ahead');
     const waitTimeout = $('bili-fix-wait-timeout');
     const disableJump = $('bili-fix-disable-jump');
     const autoPause = $('bili-fix-auto-pause');
@@ -1217,6 +1220,7 @@
     const diagnostics = $('bili-fix-diagnostics');
     if (maxRetries) maxRetries.value = config.maxRetries;
     if (retryInterval) retryInterval.value = config.retryInterval;
+    if (bufferAhead) bufferAhead.value = config.minBufferAhead;
     if (waitTimeout) waitTimeout.value = config.waitTimeout;
     if (disableJump) disableJump.checked = !!config.disableJumpGaps;
     if (autoPause) autoPause.checked = !!config.autoPauseOnGap;
@@ -1230,9 +1234,11 @@
     const $ = (id) => state.ui.panel.querySelector('#' + id);
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
+    const bufferAhead = $('bili-fix-buffer-ahead');
     const waitTimeout = $('bili-fix-wait-timeout');
     config.maxRetries = clamp(parseInt(maxRetries && maxRetries.value, 10) || DEFAULTS.maxRetries, 1, 100);
     config.retryInterval = clamp(parseInt(retryInterval && retryInterval.value, 10) || DEFAULTS.retryInterval, 200, 10000);
+    config.minBufferAhead = clamp(parseInt(bufferAhead && bufferAhead.value, 10) || DEFAULTS.minBufferAhead, 10, 120);
     config.waitTimeout = clamp(parseInt(waitTimeout && waitTimeout.value, 10) || DEFAULTS.waitTimeout, 5, 120);
     config.disableJumpGaps = !!($('bili-fix-disable-jump') && $('bili-fix-disable-jump').checked);
     config.autoPauseOnGap = !!($('bili-fix-auto-pause') && $('bili-fix-auto-pause').checked);
@@ -1247,7 +1253,7 @@
     updateBarVisibility();
     syncPanelFromConfig();
     closeSettings();
-    diag('config', 'saved', { diagnostics: diagState.enabled, maxRetries: config.maxRetries, retryInterval: config.retryInterval });
+    diag('config', 'saved', { diagnostics: diagState.enabled, maxRetries: config.maxRetries, retryInterval: config.retryInterval, minBufferAhead: config.minBufferAhead });
     diagFlush();
     showStatus('设置已保存', 'ok', 3000);
     log('设置已保存', config);
@@ -1400,9 +1406,14 @@
 
   // dash.js 用「当前缓冲余量 < 缓冲目标」来决定是否继续请求下一片：
   // 视频目标取 stableBufferTime 或 bufferTimeAtTopQuality(LongForm)，音频跟随视频。
-  // B 站的动态缓冲、试看限制、切清晰度时的 bufferCap 都可能把目标临时调到 10 秒以下，
-  // 导致播放位置快到了才开始补数据。这里给三个缓冲目标加下限，只抬高低于 10 秒的值，
+  // B 站的动态缓冲、试看限制、切清晰度时的 bufferCap 都可能把目标临时调到下限以下，
+  // 导致播放位置快到了才开始补数据。这里给三个缓冲目标加下限，只抬高低于设置值的值，
   // 不改变 B 站设的更大缓冲目标；暂停时是否后台加载仍由播放器自己的 scheduleWhilePaused 决定。
+  // 设置值来自 config.minBufferAhead（默认 20 秒，可在设置面板修改，范围 10–120 秒）。
+  function effectiveMinBufferAhead() {
+    return clamp(Math.round(Number(config.minBufferAhead)) || DEFAULTS.minBufferAhead, 10, 120);
+  }
+
   function enforceMinBufferAhead(core) {
     if (!core) return;
     const targets = [
@@ -1417,9 +1428,10 @@
           const original = core[setter];
           const wrapped = function (value) {
             const num = Number(value);
+            const min = effectiveMinBufferAhead();
             if (value !== undefined && value !== null && value !== '' &&
-                isFinite(num) && num < MIN_BUFFER_AHEAD) {
-              return original.call(this, MIN_BUFFER_AHEAD);
+                isFinite(num) && num < min) {
+              return original.call(this, min);
             }
             return original.apply(this, arguments);
           };
@@ -1428,9 +1440,10 @@
         }
         if (typeof core[getter] === 'function') {
           const current = core[getter]();
-          if (typeof current === 'number' && isFinite(current) && current < MIN_BUFFER_AHEAD) {
-            core[setter](MIN_BUFFER_AHEAD);
-            diag('core', 'buffer-floor', { name: setter, from: diagRound(current), to: MIN_BUFFER_AHEAD });
+          const min = effectiveMinBufferAhead();
+          if (typeof current === 'number' && isFinite(current) && current < min) {
+            core[setter](min);
+            diag('core', 'buffer-floor', { name: setter, from: diagRound(current), to: min });
           }
         }
       } catch (err) {
@@ -1487,7 +1500,7 @@
       }
     }
 
-    // 4. 保证播放器至少提前 10 秒加载后续分片，避免缓冲见底才开始补数据。
+    // 4. 保证播放器至少按配置值（默认 20 秒）提前加载后续分片，避免缓冲见底才开始补数据。
     enforceMinBufferAhead(core);
 
     // 5. 监听重试与跳段事件。
@@ -1691,7 +1704,7 @@
     const to = Number(event && (event.destination != null ? event.destination : event.seekToPosition));
     diag('core', 'predict-seek', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('predictSeek', event);
-    pauseForGap(video, '播放器准备跳过未加载片段，已暂停等待', isFiniteNumber(to) ? to : (isFiniteNumber(from) ? from + 1 : null));
+    pauseForGap(video, '播放器准备跳过未加载片段，等待加载', isFiniteNumber(to) ? to : (isFiniteNumber(from) ? from + 1 : null));
   }
 
   function onJumpMediaGap(event) {
@@ -1703,7 +1716,7 @@
     const to = Number(event && event.seekToPosition);
     diag('core', 'jump-gap', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('jumpMediaGap', event);
-    pauseForGap(video, '播放器跳过了未加载片段，已暂停等待', isFiniteNumber(to) ? to : null);
+    pauseForGap(video, '播放器跳过了未加载片段，等待加载', isFiniteNumber(to) ? to : null);
   }
 
   function onBufferStalled(event) {
@@ -2283,7 +2296,7 @@
       if (state.audioGapCandidate && state.audioGapCandidate.type === 'missing' &&
           Math.abs(state.audioGapCandidate.current - current) < 1.5) {
         state.audioGapCandidate = null;
-        pauseForGap(video, '音频片段缺失，已暂停等待加载', current, 'audio', current);
+        pauseForGap(video, '音频片段缺失，等待加载', current, 'audio', current);
       } else {
         state.audioGapCandidate = { type: 'missing', current, at: Date.now() };
       }
@@ -2298,7 +2311,7 @@
       if (state.audioGapCandidate && state.audioGapCandidate.type === 'ahead' &&
           Math.abs(state.audioGapCandidate.end - info.end) < 0.5) {
         state.audioGapCandidate = null;
-        pauseForGap(video, '前方音频片段缺失，已暂停等待加载', nextStart, 'audio', info.end);
+        pauseForGap(video, '前方音频片段缺失，等待加载', nextStart, 'audio', info.end);
       } else {
         state.audioGapCandidate = { type: 'ahead', end: info.end, nextStart, at: Date.now() };
       }
@@ -2307,11 +2320,11 @@
 
     state.audioGapCandidate = null;
 
-    // 音频缓冲明显落后视频，且当前音频快耗尽时暂停等待。
+    // 音频缓冲明显落后视频，且当前音频快耗尽时进入等待状态。
     const audioEnd = getMaxBufferedEnd(sb);
     const videoEnd = getMaxBufferedEnd(video);
     if (videoEnd - audioEnd > 2 && remaining < 1.2) {
-      pauseForGap(video, '音频缓冲落后于视频，已暂停等待加载', audioEnd, 'audio', audioEnd);
+      pauseForGap(video, '音频缓冲落后于视频，等待加载', audioEnd, 'audio', audioEnd);
     }
   }
 
@@ -2327,7 +2340,7 @@
     if (!video || video.paused || state.pendingGap) return;
     const current = video.currentTime;
     if (from > current + 8 || to < current - 1) return;
-    pauseForGap(video, '检测到音频缓冲空洞，已暂停等待加载', to, 'audio', from);
+    pauseForGap(video, '检测到音频缓冲空洞，等待加载', to, 'audio', from);
   }
 
   function onPaddingFramesSuccess(event) {
@@ -2343,18 +2356,18 @@
     if (video.currentTime < start - 1 || video.currentTime > end + 1) return;
     if (Date.now() - state.paddingDialogAt < 10000) return;
     state.paddingDialogAt = Date.now();
-    try { video.pause(); } catch (err) {}
-    showStatus('音频空洞已被静音填充，已暂停', 'warn', 0);
+    // 不再因为音频被静音填充而暂停视频；只提示用户，可以选择跳过缺失段。
+    showStatus('音频空洞已被静音填充', 'warn', 0);
     enqueueDialog({
       title: '音频中断已被填充',
-      message: '播放器用静音填充了一段缺失的音频（' + fmtTime(start) + ' - ' + fmtTime(end) + '）。\n可以继续播放，或跳过这一段。',
+      message: '播放器用静音填充了一段缺失的音频（' + fmtTime(start) + ' - ' + fmtTime(end) + '）。\n可以继续观看，或跳过这一段。',
       buttons: [
-        { text: '继续播放', value: 'play', primary: true },
+        { text: '知道了', value: 'ok', primary: true },
         { text: '跳过这一段', value: 'skip' },
       ],
     }).then(function (choice) {
       if (choice === 'skip') skipGap(video);
-      else if (choice === 'play') video.play().catch(function () {});
+      else if (choice === 'ok') showStatus(defaultStatusText(), 'ok', 0);
     });
   }
 
@@ -2365,7 +2378,7 @@
     if (video.ended || video.readyState < 2) return false;
     if (Date.now() < state.userSeekUntil) return false;
 
-    // 已经因为 gap 暂停过：拦下播放器随后补发的 seek。
+    // 已经进入 gap 等待状态：拦下播放器随后补发的 seek。
     if (state.pendingGap) {
       const to = state.pendingGap.to;
       if (isFiniteNumber(to) && Math.abs(target - to) < 1.0) return true;
@@ -2395,9 +2408,13 @@
     bumpStat('blocked');
     diag('script', 'block-seek', { target: diagRound(target), snap: diagSnapshotLight() });
     log('拦截跳段', video.currentTime, '->', target);
-    pauseForGap(video, '已拦截播放器跳过未加载片段，暂停等待加载', target);
+    pauseForGap(video, '已拦截播放器跳过未加载片段，等待加载', target);
   }
 
+  // 进入等待状态：记录缺失位置、触发恢复检查和超时提示。
+  // 加载等待期间不暂停视频（历史函数名和诊断事件名 script/pause-gap 沿用旧名）；
+  // 视频由浏览器自然缓冲，拦截跳段仍由 currentTime hook 等逻辑负责。
+  // 只有用户手动选择“暂停等待”或执行换源时，才会主动暂停视频。
   function pauseForGap(video, reason, target, media, watchFrom) {
     if (!video) return;
     const now = Date.now();
@@ -2429,13 +2446,7 @@
       wasPlaying: state.wasPlaying,
     }, diagSnapshot()));
 
-    try {
-      video.pause();
-    } catch (err) {
-      /* ignore */
-    }
-
-    showStatus(reason || '检测到未加载片段，已暂停等待', 'warn', 5000);
+    showStatus(reason || '检测到未加载片段，等待加载', 'warn', 5000);
     nudgeReload(video);
     startWatchdog(video);
   }
@@ -2750,7 +2761,7 @@
     if (next == null || next - end < 0.3) return;
 
     log('检测到前方缓冲空洞', { current, end, next });
-    pauseForGap(video, '前方片段缺失，已暂停等待加载', next);
+    pauseForGap(video, '前方片段缺失，等待加载', next);
   }
 
   /* =========================================================================
@@ -2903,7 +2914,14 @@
       } else if (choice === 'skip') {
         skipGap(getVideo());
       } else {
-        pauseForGap(getVideo(), '已暂停，等待片段加载', null);
+        const v = getVideo();
+        if (v) {
+          // 自动等待不再暂停视频；这里用户明确选择了“暂停等待”，才真正暂停。
+          // 先登记等待状态（此时视频还在播放，wasPlaying=true），再暂停；
+          // 片段加载完成后 watchdog 会按原来的播放意图自动恢复播放。
+          pauseForGap(v, '已暂停，等待片段加载', null);
+          try { v.pause(); } catch (err) {}
+        }
       }
       diag('dialog', 'retry-choice', { id: key, choice: choice, runtimeMaxRetries: state.runtimeMaxRetries });
     });
@@ -2939,8 +2957,8 @@
       } else if (choice === 'reload') {
         pageWindow.location.reload();
       } else {
-        // Esc 或取消：保持暂停，允许用户稍后手动继续。
-        showStatus('已暂停等待片段加载', 'warn', 0);
+        // Esc 或取消：只关闭弹窗，不改变视频的播放/暂停状态。
+        showStatus('等待片段加载', 'warn', 0);
       }
     });
   }
@@ -3042,9 +3060,9 @@
     const video = state.video;
     if (!video) return;
     if (state.pendingGap) {
-      // 尊重用户手动点击播放的意图，允许继续播放；如果播放器再次尝试
-      // 跳过缺失片段，currentTime setter 会继续拦截。
-      showStatus('继续播放，等待缺失片段…', 'warn', 3000);
+      // 等待加载不会暂停视频；如果播放器再次尝试跳过缺失片段，
+      // currentTime setter 会继续拦截。
+      showStatus('等待缺失片段加载…', 'warn', 3000);
       return;
     }
     // 刚恢复播放时 buffered 可能还没更新，延迟检查当前时间是否真的有数据。
@@ -3055,7 +3073,7 @@
       // 视频没数据但音频有，video.buffered 仍会显示有缓冲；
       // 这里用双缓冲判断，避免播放器直接跳过没画面的那一段。
       if (video.readyState >= 2 && !isGapRangeReady(video, video.currentTime - 0.2)) {
-        pauseForGap(video, '当前片段未加载，已暂停等待', null);
+        pauseForGap(video, '当前片段未加载，等待加载', null);
       }
     }, 350);
   }
