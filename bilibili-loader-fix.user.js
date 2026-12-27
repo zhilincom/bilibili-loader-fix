@@ -998,22 +998,54 @@
         bottom: 124px !important;
         z-index: 2147483646 !important;
         width: 304px !important;
+        max-width: calc(100% - 32px) !important;
+        /* 底部给状态条留出 124px、顶部至少留 16px；内容放不下时只滚动中间区域 */
+        max-height: calc(100% - 140px) !important;
         box-sizing: border-box !important;
-        padding: 16px !important;
+        padding: 0 !important;
         border-radius: 12px !important;
         background: #18191c !important;
         border: 1px solid rgba(255, 255, 255, 0.08) !important;
         box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45) !important;
         color: #e3e5e7 !important;
         font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+        flex-direction: column !important;
+        overflow: hidden !important;
       }
       #bili-fix-panel * { box-sizing: border-box !important; }
       #bili-fix-panel .bili-fix-panel-title {
+        flex: 0 0 auto !important;
         display: flex !important; align-items: center !important; justify-content: space-between !important;
-        margin-bottom: 12px !important; font-size: 14px !important; font-weight: 600 !important;
+        margin: 0 !important;
+        padding: 14px 16px 10px !important;
+        font-size: 14px !important; font-weight: 600 !important;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+      }
+      #bili-fix-panel .bili-fix-panel-body {
+        flex: 1 1 auto !important;
+        min-height: 0 !important;
+        overflow-y: auto !important;
+        overscroll-behavior: contain !important;
+        padding: 12px 16px 16px !important;
+        scrollbar-width: thin !important;
+        scrollbar-color: rgba(255, 255, 255, 0.18) transparent !important;
+      }
+      #bili-fix-panel .bili-fix-panel-body::-webkit-scrollbar { width: 8px !important; }
+      #bili-fix-panel .bili-fix-panel-body::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.18) !important;
+        border-radius: 4px !important;
       }
       #bili-fix-panel .bili-fix-panel-sub {
-        margin: -6px 0 12px !important; color: #9499a0 !important; font-size: 11px !important;
+        margin: 0 0 12px !important; color: #9499a0 !important; font-size: 11px !important;
+      }
+      @media (max-height: 480px) {
+        #bili-fix-panel {
+          bottom: 8px !important;
+          max-height: calc(100% - 16px) !important;
+        }
+      }
+      @media (max-width: 360px) {
+        #bili-fix-panel { right: 8px !important; max-width: calc(100% - 16px) !important; }
       }
       #bili-fix-panel .bili-fix-row {
         display: flex !important; align-items: center !important; justify-content: space-between !important;
@@ -1100,11 +1132,17 @@
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
+        padding: 12px !important;
+        box-sizing: border-box !important;
         background: rgba(0, 0, 0, 0.55) !important;
         backdrop-filter: blur(2px) !important;
       }
       .bili-fix-dialog {
         width: min(430px, calc(100vw - 40px)) !important;
+        max-height: 100% !important;
+        box-sizing: border-box !important;
+        overflow-y: auto !important;
+        overscroll-behavior: contain !important;
         padding: 20px !important;
         border-radius: 12px !important;
         background: #18191c !important;
@@ -1200,6 +1238,7 @@
         <span>Bili 断片守护</span>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="close">关闭</button>
       </div>
+      <div class="bili-fix-panel-body">
       <div class="bili-fix-panel-sub">播放器尝试跳过未加载片段时，拦截跳段并等待加载，不暂停视频。</div>
       <div class="bili-fix-stats">
         <div class="bili-fix-stats-title">运行统计</div>
@@ -1231,6 +1270,7 @@
       </div>
       <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。提前加载时长设置缓冲目标下限（10–120 秒，默认 20 秒），只抬高低于该值的目标，不降低更大的目标。</div>
       <div class="bili-fix-hint">分片缓存保存在当前页面的浏览器磁盘存储里（IndexedDB）：只在本页内回退/拖动时命中，刷新或关闭页面后失效并自动清理，未及清理的残留会在下次打开 B 站页面时清扫；不会保存成普通的视频文件。</div>
+      </div>
     `;
     panel.addEventListener('click', (event) => {
       const action = event.target && event.target.getAttribute && event.target.getAttribute('data-action');
@@ -1344,7 +1384,7 @@
     if (!state.ui.panel) return;
     syncPanelFromConfig();
     updateStatsUI();
-    state.ui.panel.style.display = 'block';
+    state.ui.panel.style.display = 'flex';
     mountOverlay(state.ui.panel);
   }
 
