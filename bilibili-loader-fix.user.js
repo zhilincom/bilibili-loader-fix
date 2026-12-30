@@ -3579,6 +3579,20 @@
     return isGapRangeReady(video, watchFrom);
   }
 
+  // 恢复要求从缺口起点开始连续有数据，不能只看带大容差的单点：
+  // 否则缺口前的旧区间或缺口后的下一段都会被当成“已补上”。
+  function isContinuouslyBuffered(sb, from, ahead) {
+    if (!sb || !sb.buffered) return false;
+    try {
+      for (let i = 0; i < sb.buffered.length; i++) {
+        const start = sb.buffered.start(i);
+        const end = sb.buffered.end(i);
+        if (start <= from + 0.05 && end >= from + ahead) return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
   function hasBufferedRanges(sb) {
     try {
       return !!(sb && sb.buffered && sb.buffered.length > 0);
@@ -3593,16 +3607,16 @@
   // 所以恢复判断要分别检查当前视频所属 MediaSource 的视频和音频 SourceBuffer。
   function isGapRangeReady(video, watchFrom) {
     if (!video) return false;
-    const at = watchFrom + 0.4;
+    const ahead = 0.4;
     const videoSb = getActiveSourceBuffer('video', video);
     if (hasBufferedRanges(videoSb)) {
-      if (!isBuffered(videoSb, at, 0.5)) return false;
-    } else if (!isBuffered(video, at, 0.5)) {
+      if (!isContinuouslyBuffered(videoSb, watchFrom, ahead)) return false;
+    } else if (!isContinuouslyBuffered(video, watchFrom, ahead)) {
       return false;
     }
     const audioSb = getActiveSourceBuffer('audio', video);
     if (hasBufferedRanges(audioSb)) {
-      if (!isBuffered(audioSb, at, 0.5)) return false;
+      if (!isContinuouslyBuffered(audioSb, watchFrom, ahead)) return false;
     }
     return true;
   }
@@ -3674,7 +3688,7 @@
     if (next == null || next - end < 0.3) return;
 
     log('检测到前方缓冲空洞', { current, end, next });
-    pauseForGap(video, '前方片段缺失，等待加载', next);
+    pauseForGap(video, '前方片段缺失，等待加载', next, 'video', end);
   }
 
   /* =========================================================================
