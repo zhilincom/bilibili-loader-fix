@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 断片修复 · 暂停等待加载
 // @namespace    https://github.com/zhilincom/bilibili-loader-fix
-// @version      1.5.0
-// @description  阻止 B 站播放器跳过未加载的视频片段，改为等待加载且不暂停视频；默认至少提前 20 秒缓冲后续分片（可配置）；分片加载失败自动重试，第一次重试也失败后轻量换源（不重建内核、不清缓冲）；已加载分片缓存到本页 IndexedDB，回退/拖动时优先回放；重试达到上限才弹窗询问；支持诊断、设置和油猴菜单控制。
+// @version      1.6.0
+// @description  阻止 B 站播放器跳过未加载的视频片段，只在播放位置真正缺数据时等待加载且不主动暂停视频；默认至少提前 20 秒缓冲后续分片（可配置）；长时间未播放后点击播放先刷新播放地址（过期时间可配置），不尝试旧链接；分片失败自动重试并无缝改址换源（不替换清单、不重建内核、不清缓冲、不改清晰度）；已加载分片缓存到本页 IndexedDB，回退/拖动时优先回放；重试达到上限才弹窗询问；支持诊断、设置和油猴菜单控制。
 // @author       Lone
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -38,15 +38,19 @@
  *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
  *      第一次重试也失败后无缝刷新播放地址；换源后的重试再次达到上限才弹窗询问。
    *   3. 把播放器的缓冲目标下限设为可配置值（默认 20 秒），保证提前加载后续分片。
-   *   4. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
-   *      试图跳过未加载区间，就拦截这次跳段并等待加载，而不是让它跳过去；
-   *      加载等待期间不暂停视频，由浏览器自然缓冲。
- *   5. 普通 /video/ 页自动换源时用 WBI 签名请求新的 playurl，按媒体文件名
- *      建立地址映射，在 XHR open() 时把后续分片请求改写到新签名地址；
- *      不调用 core.updateSource()，不替换清单、不重建内核、不清已有缓冲、
- *      不改变清晰度。手动重试弹窗里的失效换源 / 超时弹窗里的换源重载仍走
- *      player.reloadAccess() 重入口。
-   *   6. 成功下载的 .m4s 分片在本页会话内额外缓存到 IndexedDB；同一分片再次
+   *   4. 只有当前播放位置真正缺数据（视频 readyState<3/卡在当前帧，或音频不
+   *      覆盖当前时间）并连续两次确认后才进入等待状态；不提前检查前方空洞，
+   *      不提前拦截 seek，也不调用 pause()。进入等待后拦截播放器为跳过缺口补发
+   *      的 seek；补齐后自动继续，由浏览器自然缓冲/B 站继续加载分片。
+   *   5. 普通 /video/ 页自动换源时用 WBI 签名请求新的 playurl，按媒体文件名
+   *      建立地址映射，在 XHR open() 时把后续分片请求改写到新签名地址；
+   *      不调用 core.updateSource()，不替换清单、不重建内核、不清已有缓冲、
+   *      不改变清晰度。手动重试弹窗里的失效换源 / 超时弹窗里的换源重载仍走
+   *      player.reloadAccess() 重入口。
+   *   6. 长时间未播放或地址超过 deadline 后点击播放/发起媒体请求时，先进入
+   *      地址闸门：媒体 XHR 延迟 open/send，等新地址就绪后再以新地址发送，
+   *      不会先尝试旧链接。链接过期时间可在设置面板配置。
+   *   7. 成功下载的 .m4s 分片在本页会话内额外缓存到 IndexedDB；同一分片再次
    *      被请求时（CDN/签名变化不影响）直接从缓存回放给播放器，刷新或关闭页面
    *      后失效清理；残留会话在下次打开 B 站页面时清扫。
    * ======================================================================= */
@@ -54,7 +58,7 @@
   const STORAGE_KEY = 'bili_loader_fix_config_v1';
   const STATS_KEY = 'bili_loader_fix_stats_v1';
   const LOG_PREFIX = '[BiliFix]';
-  const SCRIPT_VERSION = '1.5.0';
+  const SCRIPT_VERSION = '1.6.0';
   const DIAG_INDEX_KEY = 'bili_loader_fix_diag_index_v1';
   const DIAG_SESSION_PREFIX = 'bili_loader_fix_diag_s_';
   const DIAG_SCHEMA = 1;
@@ -75,7 +79,7 @@
     segmentCache: true,      // 把已加载分片缓存到当前页面会话的 IndexedDB（刷新/关闭后清理）
     segmentCacheLimitMB: 512, // 分片缓存上限（MB，32–4096）
     disableJumpGaps: true,   // 关闭 dash.js 的 jumpGaps（预判跳段）
-    autoPauseOnGap: true,    // 检测到跳段/缓冲空洞时拦截并进入等待（不暂停视频；键名沿用旧名）
+    autoPauseOnGap: true,    // 只在播放位置真正缺数据时进入等待（不主动暂停视频；键名沿用旧名）
     waitTimeout: 15,         // 等待加载超时（秒）
     showStatus: true,        // 显示右下角状态条
     debug: false,            // 控制台调试日志
@@ -1392,7 +1396,7 @@
         <button class="bili-fix-btn bili-fix-btn-small" data-action="close">关闭</button>
       </div>
       <div class="bili-fix-panel-body">
-      <div class="bili-fix-panel-sub">播放器尝试跳过未加载片段时，拦截跳段并等待加载，不暂停视频。</div>
+      <div class="bili-fix-panel-sub">只在播放位置真正缺数据时显示等待；禁止播放器跳过未加载片段，不主动暂停视频。</div>
       <div class="bili-fix-stats">
         <div class="bili-fix-stats-title">运行统计</div>
         <div class="bili-fix-stat-row"><span>触发重试</span><strong id="bili-fix-stat-retries">0</strong></div>
@@ -1408,7 +1412,7 @@
       <div class="bili-fix-row"><label for="bili-fix-cache-limit">分片缓存上限（MB）</label><input id="bili-fix-cache-limit" type="number" min="32" max="4096" step="32"></div>
       <div class="bili-fix-row"><label for="bili-fix-wait-timeout">等待超时（秒）</label><input id="bili-fix-wait-timeout" type="number" min="5" max="120" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-disable-jump">关闭播放器预判跳段</label><input id="bili-fix-disable-jump" type="checkbox"></div>
-      <div class="bili-fix-row"><label for="bili-fix-auto-pause">启用跳段检测与等待</label><input id="bili-fix-auto-pause" type="checkbox"></div>
+      <div class="bili-fix-row"><label for="bili-fix-auto-pause">启用缺失片段检测与等待</label><input id="bili-fix-auto-pause" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-show-status">显示右下角状态条</label><input id="bili-fix-show-status" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-debug">调试日志</label><input id="bili-fix-debug" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-diagnostics">记录诊断埋点</label><input id="bili-fix-diagnostics" type="checkbox"></div>
@@ -1952,26 +1956,17 @@
   }
 
   function onPredictSeek(event) {
-    if (!config.autoPauseOnGap) return;
-    const video = getVideo();
-    if (!video) return;
     const from = Number(event && event.currentTime);
     const to = Number(event && (event.destination != null ? event.destination : event.seekToPosition));
     diag('core', 'predict-seek', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('predictSeek', event);
-    pauseForGap(video, '播放器准备跳过未加载片段，等待加载', isFiniteNumber(to) ? to : (isFiniteNumber(from) ? from + 1 : null));
   }
 
   function onJumpMediaGap(event) {
-    if (!config.autoPauseOnGap) return;
-    if (event && event.toEnd) return; // 跳到流结尾不拦
-    const video = getVideo();
-    if (!video) return;
     const from = Number(event && event.time);
     const to = Number(event && event.seekToPosition);
     diag('core', 'jump-gap', { from: diagRound(from), to: diagRound(to), snap: diagSnapshotLight() });
     log('jumpMediaGap', event);
-    pauseForGap(video, '播放器跳过了未加载片段，等待加载', isFiniteNumber(to) ? to : null);
   }
 
   function onBufferStalled(event) {
@@ -3352,7 +3347,7 @@
     if (state.audioUpdateTimer) clearTimeout(state.audioUpdateTimer);
     state.audioUpdateTimer = setTimeout(function () {
       state.audioUpdateTimer = null;
-      checkAudioGap();
+      checkCurrentPlaybackGap();
     }, 80);
   }
 
@@ -3385,57 +3380,47 @@
     return max;
   }
 
-  function checkAudioGap() {
+  // 只有播放位置真正落在缺失数据上（视频卡在当前帧，或音频缓冲区已不覆盖
+  // 当前时间）才进入等待。不再检查前方空洞，也不提前拦截/提前等待。
+  // 连续两次检查命中才确认，避免正常 append 的瞬时窗口误判。
+  function checkCurrentPlaybackGap() {
     if (!config.autoPauseOnGap) return;
     const video = getVideo();
-    const sb = getActiveSourceBuffer('audio', video);
-    if (!video || !sb) return;
-    if (video.paused || video.ended || video.readyState < 2) return;
+    if (!video) return;
+    if (video.paused || video.ended || video.seeking) {
+      state.audioGapCandidate = null;
+      return;
+    }
     if (state.pendingGap) return;
     if (Date.now() < state.userSeekUntil) return;
     if (video.currentTime < 0.5) return;
 
-    let buffered;
-    try { buffered = sb.buffered; } catch (err) { return; }
-    if (!buffered || buffered.length === 0) return;
+    const videoSb = getActiveSourceBuffer('video', video);
+    const audioSb = getActiveSourceBuffer('audio', video);
+    const hasVideo = hasBufferedRanges(videoSb);
+    const hasAudio = hasBufferedRanges(audioSb);
+    const buffered = video.buffered;
+    if (!hasVideo && !hasAudio && !(buffered && buffered.length > 0)) return;
 
     const current = video.currentTime;
-    const info = getRangeInfo(sb, current);
-
-    if (!info) {
-      // 当前时间不在音频缓冲区内。等下一次检查确认，避免正常 append 瞬时间隙。
-      if (state.audioGapCandidate && state.audioGapCandidate.type === 'missing' &&
-          Math.abs(state.audioGapCandidate.current - current) < 1.5) {
-        state.audioGapCandidate = null;
+    const audioMissing = hasAudio && !getRangeInfo(audioSb, current);
+    const videoMissing = video.readyState < 3;
+    if (!audioMissing && !videoMissing) {
+      state.audioGapCandidate = null;
+      return;
+    }
+    const kind = audioMissing ? 'audio' : 'video';
+    const candidate = state.audioGapCandidate;
+    if (candidate && candidate.type === 'actual' && candidate.kind === kind &&
+        Math.abs(candidate.current - current) < 1.0) {
+      state.audioGapCandidate = null;
+      if (kind === 'audio') {
         pauseForGap(video, '音频片段缺失，等待加载', current, 'audio', current);
       } else {
-        state.audioGapCandidate = { type: 'missing', current, at: Date.now() };
+        pauseForGap(video, '当前片段未加载，等待加载', null, 'video', current);
       }
-      return;
-    }
-
-    const nextStart = getNextBufferedStart(sb, info.end);
-    const gap = nextStart != null ? nextStart - info.end : 0;
-    const remaining = info.end - current;
-
-    if (remaining < 1.2 && gap > 0.15 && nextStart - current < 8) {
-      if (state.audioGapCandidate && state.audioGapCandidate.type === 'ahead' &&
-          Math.abs(state.audioGapCandidate.end - info.end) < 0.5) {
-        state.audioGapCandidate = null;
-        pauseForGap(video, '前方音频片段缺失，等待加载', nextStart, 'audio', info.end);
-      } else {
-        state.audioGapCandidate = { type: 'ahead', end: info.end, nextStart, at: Date.now() };
-      }
-      return;
-    }
-
-    state.audioGapCandidate = null;
-
-    // 音频缓冲明显落后视频，且当前音频快耗尽时进入等待状态。
-    const audioEnd = getMaxBufferedEnd(sb);
-    const videoEnd = getMaxBufferedEnd(video);
-    if (videoEnd - audioEnd > 2 && remaining < 1.2) {
-      pauseForGap(video, '音频缓冲落后于视频，等待加载', audioEnd, 'audio', audioEnd);
+    } else {
+      state.audioGapCandidate = { type: 'actual', kind: kind, current: current, at: Date.now() };
     }
   }
 
@@ -3447,11 +3432,6 @@
     if (!isFiniteNumber(from) || !isFiniteNumber(to)) return;
     if (to - from < 0.15) return; // 过滤 append 过程中的微小间隙
     diag('core', 'split-gap', { from: diagRound(from), to: diagRound(to), mediaType: event.mediaType }, true);
-    const video = getVideo();
-    if (!video || video.paused || state.pendingGap) return;
-    const current = video.currentTime;
-    if (from > current + 8 || to < current - 1) return;
-    pauseForGap(video, '检测到音频缓冲空洞，等待加载', to, 'audio', from);
   }
 
   function onPaddingFramesSuccess(event) {
@@ -3489,43 +3469,29 @@
     if (video.ended || video.readyState < 2) return false;
     if (Date.now() < state.userSeekUntil) return false;
 
-    // 已经进入 gap 等待状态：拦下播放器随后补发的 seek。
-    if (state.pendingGap) {
-      const to = state.pendingGap.to;
-      if (isFiniteNumber(to) && Math.abs(target - to) < 1.0) return true;
-      if (target > video.currentTime + 1.0) return true;
-      return false;
-    }
-
-    if (video.paused) return false;
-
-    const current = video.currentTime;
-    if (!(target > current + 1.2)) return false;
-
-    // 当前缓冲还有较多余量时，可能是正常 seek 或切换，不拦。
-    // 用当前视频所属 MediaSource 的视频 SourceBuffer 量余量：
-    // video.buffered 只是音视频交集，无法分别反映两路各自缓冲到哪。
-    const videoSb = getActiveSourceBuffer('video', video);
-    const end = getBufferedEnd(hasBufferedRanges(videoSb) ? videoSb : video, current);
-    if (end - current > 1.5) return false;
-
-    // 目标仍在当前缓冲区内，不需要拦。
-    if (target <= end + 0.1) return false;
-
-    return true;
+    // 只在已经到达缺口、进入等待状态后，拦下播放器为了跳过缺口而补发的 seek。
+    // 播放位置还没到缺口时不做任何提前拦截/提前等待，交由 setJumpGaps(false) 阻止跳段。
+    if (!state.pendingGap) return false;
+    const to = state.pendingGap.to;
+    if (isFiniteNumber(to) && Math.abs(target - to) < 1.0) return true;
+    if (target > video.currentTime + 1.0) return true;
+    return false;
   }
 
   function handleGapSeek(video, target) {
     bumpStat('blocked');
     diag('script', 'block-seek', { target: diagRound(target), snap: diagSnapshotLight() });
     log('拦截跳段', video.currentTime, '->', target);
-    pauseForGap(video, '已拦截播放器跳过未加载片段，等待加载', target);
+    // 已经在等待状态中，不重复刷新等待计时；保持当前缺口的恢复条件。
+    if (state.pendingGap && isFiniteNumber(target) && !isFiniteNumber(state.pendingGap.to)) {
+      state.pendingGap.to = target;
+    }
   }
 
-  // 进入等待状态：记录缺失位置、触发恢复检查和超时提示。
+  // 进入等待状态：只在播放位置真正缺数据时调用（见 checkCurrentPlaybackGap）。
   // 加载等待期间不暂停视频（历史函数名和诊断事件名 script/pause-gap 沿用旧名）；
-  // 视频由浏览器自然缓冲，拦截跳段仍由 currentTime hook 等逻辑负责。
-  // 只有用户手动选择“暂停等待”或执行换源时，才会主动暂停视频。
+  // 视频由浏览器自然缓冲，只有已经处于等待时 currentTime hook 才拦下跳段 seek。
+  // 只有用户手动选择“暂停等待”或执行重入口换源时，才会主动暂停视频。
   function pauseForGap(video, reason, target, media, watchFrom) {
     if (!video) return;
     const now = Date.now();
@@ -4463,29 +4429,6 @@
     showStatus('已跳过缺失片段（' + fmtTime(current) + ' → ' + fmtTime(target) + '）', 'warn', 5000);
   }
 
-  function checkUpcomingGap(video) {
-    if (!config.autoPauseOnGap || !video || video.paused || video.ended) return;
-    if (state.pendingGap) return;
-    if (Date.now() < state.userSeekUntil) return;
-    const now = Date.now();
-    if (now - state.lastGapCheck < 300) return;
-    state.lastGapCheck = now;
-    if (video.readyState < 2 || !video.buffered || video.buffered.length === 0) return;
-
-    // 前方空洞按当前视频所属 MediaSource 的视频 SourceBuffer 判断：
-    // video.buffered 只是音视频交集，看不出是哪一路缺数据。
-    const videoSb = getActiveSourceBuffer('video', video);
-    const source = hasBufferedRanges(videoSb) ? videoSb : video;
-    const current = video.currentTime;
-    const end = getBufferedEnd(source, current);
-    if (end - current > 0.8) return;
-    const next = getNextBufferedStart(source, end);
-    if (next == null || next - end < 0.3) return;
-
-    log('检测到前方缓冲空洞', { current, end, next });
-    pauseForGap(video, '前方片段缺失，等待加载', next, 'video', end);
-  }
-
   /* =========================================================================
    * 弹窗
    * ======================================================================= */
@@ -4768,7 +4711,6 @@
       }
       return;
     }
-    checkUpcomingGap(video);
   }
 
   function onWaiting() {
@@ -4794,17 +4736,6 @@
       showStatus('等待缺失片段加载…', 'warn', 3000);
       return;
     }
-    // 刚恢复播放时 buffered 可能还没更新，延迟检查当前时间是否真的有数据。
-    setTimeout(() => {
-      if (!video.isConnected || video.paused || state.pendingGap) return;
-      // 用户主动 seek 到未缓冲位置时，浏览器本来就会等待，不要重复打断。
-      if (Date.now() < state.userSeekUntil) return;
-      // 视频没数据但音频有，video.buffered 仍会显示有缓冲；
-      // 这里用双缓冲判断，避免播放器直接跳过没画面的那一段。
-      if (video.readyState >= 2 && !isGapRangeReady(video, video.currentTime - 0.2)) {
-        pauseForGap(video, '当前片段未加载，等待加载', null);
-      }
-    }, 350);
   }
 
   function onProgress() {
@@ -5030,7 +4961,7 @@
 
     // 250ms 兜底轮询；音频 SourceBuffer 的 updateend 和 B 站 gap 事件
     // 是主触发路径，轮询只用于防止漏绑/短暂事件窗口。
-    state.audioGapTimer = setInterval(checkAudioGap, 250);
+    state.audioGapTimer = setInterval(checkCurrentPlaybackGap, 250);
     state.diagTimer = setInterval(diagSample, DIAG_SAMPLE_INTERVAL);
 
     if (pageDocument.readyState === 'loading') {
@@ -5101,7 +5032,7 @@
       bumpStat,
       updateStatsUI,
       defaultStatusText,
-      checkAudioGap,
+      checkCurrentPlaybackGap,
       hookSourceBuffers,
     };
   }
