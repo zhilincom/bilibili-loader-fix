@@ -35,15 +35,17 @@
    * 本脚本主要做这些事：
    *   1. 接管 pageWindow.dashjs.MediaPlayer 创建的实例，强制关闭 jumpGaps，
    *      从源头阻止“预判跳段”。
-   *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
-   *      第一次重试也失败后轻量换源；换源后的重试再次达到上限才弹窗询问。
+ *   2. 把分片重试次数提高到 10 次（可配置），并监听 requestRetryed；
+ *      第一次重试也失败后无缝刷新播放地址；换源后的重试再次达到上限才弹窗询问。
    *   3. 把播放器的缓冲目标下限设为可配置值（默认 20 秒），保证提前加载后续分片。
    *   4. 在 pageWindow.HTMLMediaElement.currentTime 上做兜底拦截：如果播放器仍然
    *      试图跳过未加载区间，就拦截这次跳段并等待加载，而不是让它跳过去；
    *      加载等待期间不暂停视频，由浏览器自然缓冲。
-   *   5. 普通 /video/ 页自动换源时重新请求 playurl，再调用 core.updateSource()
-   *      替换流地址；不重建内核、不清已有缓冲，也不重置播放时间。手动重试弹窗
-   *      里的失效换源 / 超时弹窗里的换源重载仍走 player.reloadAccess() 重入口。
+ *   5. 普通 /video/ 页自动换源时用 WBI 签名请求新的 playurl，按媒体文件名
+ *      建立地址映射，在 XHR open() 时把后续分片请求改写到新签名地址；
+ *      不调用 core.updateSource()，不替换清单、不重建内核、不清已有缓冲、
+ *      不改变清晰度。手动重试弹窗里的失效换源 / 超时弹窗里的换源重载仍走
+ *      player.reloadAccess() 重入口。
    *   6. 成功下载的 .m4s 分片在本页会话内额外缓存到 IndexedDB；同一分片再次
    *      被请求时（CDN/签名变化不影响）直接从缓存回放给播放器，刷新或关闭页面
    *      后失效清理；残留会话在下次打开 B 站页面时清扫。
@@ -145,6 +147,29 @@
     lastError: '',
   };
 
+  // 无缝换源的地址映射：key 是媒体文件名（如 xxx_da2-1-100022.m4s），
+  // value 是刚从 playurl 拿到的新签名地址。这里只替换后续请求的 URL，
+  // 不修改播放器当前清单，因此不会重建流、清缓冲或改变清晰度。
+  const sourceLinks = {
+    map: new Map(),
+    bvid: '',
+    cid: 0,
+    acquiredAt: 0,
+    deadlineAt: 0,        // URL 里的 deadline 最早过期时刻（毫秒时间戳）
+    desiredQn: 0,
+    realQ: 0,
+    refreshCount: 0,
+    lastError: '',
+    pendingRefresh: null,
+  };
+
+  // WBI 校验参数缓存。B 站的 wbi_img 密钥会轮换，因此只在内存中短时缓存。
+  const wbiState = {
+    mixinKey: '',
+    fetchedAt: 0,
+    pending: null,
+  };
+
   /* =========================================================================
    * 基础工具
    * ======================================================================= */
@@ -159,6 +184,116 @@
 
   function clamp(n, min, max) {
     return Math.min(max, Math.max(min, n));
+  }
+
+  // WBI 验签需要 MD5，而 Web Crypto 不提供 MD5，这里用一个同步的纯 JS 实现。
+  // 只处理 UTF-8 字符串输入，输出 32 位小写十六进制。
+  const MD5_K = new Uint32Array([
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ]);
+  const MD5_S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+  ];
+
+  function utf8Bytes(str) {
+    const text = String(str);
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(text);
+    const out = [];
+    for (let i = 0; i < text.length; i++) {
+      let code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        }
+      }
+      if (code < 0x80) out.push(code);
+      else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 63));
+      else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+      else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+    }
+    return new Uint8Array(out);
+  }
+
+  function md5Hex(input) {
+    const bytes = utf8Bytes(input);
+    const bitLen = bytes.length * 8;
+    const paddedLen = (((bytes.length + 8) >> 6) + 1) << 6;
+    const data = new Uint8Array(paddedLen);
+    data.set(bytes);
+    data[bytes.length] = 0x80;
+    const low = bitLen >>> 0;
+    const high = Math.floor(bitLen / 0x100000000) >>> 0;
+    for (let i = 0; i < 4; i++) {
+      data[paddedLen - 8 + i] = (low >>> (i * 8)) & 0xff;
+      data[paddedLen - 4 + i] = (high >>> (i * 8)) & 0xff;
+    }
+    let a0 = 0x67452301;
+    let b0 = 0xefcdab89;
+    let c0 = 0x98badcfe;
+    let d0 = 0x10325476;
+    const M = new Uint32Array(16);
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i++) {
+        const j = offset + i * 4;
+        M[i] = (data[j] | (data[j + 1] << 8) | (data[j + 2] << 16) | (data[j + 3] << 24)) >>> 0;
+      }
+      let A = a0;
+      let B = b0;
+      let C = c0;
+      let D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F;
+        let g;
+        if (i < 16) {
+          F = (B & C) | (~B & D);
+          g = i;
+        } else if (i < 32) {
+          F = (D & B) | (~D & C);
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          F = B ^ C ^ D;
+          g = (3 * i + 5) % 16;
+        } else {
+          F = C ^ (B | ~D);
+          g = (7 * i) % 16;
+        }
+        const sum = (F + A + MD5_K[i] + M[g]) >>> 0;
+        const s = MD5_S[i];
+        const rotated = ((sum << s) | (sum >>> (32 - s))) >>> 0;
+        A = D;
+        D = C;
+        C = B;
+        B = (B + rotated) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0;
+      b0 = (b0 + B) >>> 0;
+      c0 = (c0 + C) >>> 0;
+      d0 = (d0 + D) >>> 0;
+    }
+    function wordHex(n) {
+      let out = '';
+      for (let i = 0; i < 4; i++) out += ((n >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+      return out;
+    }
+    return wordHex(a0) + wordHex(b0) + wordHex(c0) + wordHex(d0);
   }
 
   function fmtTime(t) {
@@ -1766,8 +1901,8 @@
     if (state.sourceReloadBusy) return;
 
     // 第一次重试也失败（播放器准备第 2 次重试）后，不弹窗，直接自动换源。
-    // 自动换源改为轻量换源（重新取播放地址后 core.updateSource），不再重建内核；
-    // 换源会重置全部重试计数；同一分片换源后重新累计，再次达到上限才弹窗。
+    // 自动换源只刷新播放地址映射、让后续 XHR 改用新签名 URL，不替换播放器清单、
+    // 不重建内核；成功后重置全部重试计数，同一分片重新累计到上限才弹窗。
     const autoReloadAfter = Math.min(2, Math.max(1, effectiveMaxRetries()));
     if (effective && !record.autoReloaded && record.count >= autoReloadAfter) {
       // 先标记“自动换源决策已做”，避免轻量换源失败后对同一分片反复发起；
@@ -1778,7 +1913,7 @@
         record.count = 0;
         record.lastEffectiveAt = 0;
         state.retryRecords.set(identity, record);
-        diag('script', 'auto-source-reload', { id: identity, count: autoReloadAfter, reason: 'retry-failed', mode: 'light' });
+        diag('script', 'auto-source-reload', { id: identity, count: autoReloadAfter, reason: 'retry-failed', mode: 'url-rewrite' });
         return;
       }
     }
@@ -2683,6 +2818,7 @@
         u: diagUrl(st.url),
         r: st.range,
         wait: nextAllowed > now ? Math.round(nextAllowed - now) : 0,
+        rw: st.rewrittenUrl ? 1 : 0,
       });
       if (now < nextAllowed) {
         if (st.delayTimer) clearTimeout(st.delayTimer);
@@ -2737,21 +2873,30 @@
       })();
     }
 
-    proto.open = function (method, url) {
-      restoreSyntheticXhr(this);
-      const st = this.__biliFixReq || (this.__biliFixReq = {});
-      clearDelay(this);
-      st.method = method;
-      st.url = String(url == null ? '' : url);
-      st.headers = {};
-      st.range = '';
-      st.aborted = false;
-      st.isFragment = false;
-      st.identity = '';
-      st.cacheKey = '';
-      st.cacheHit = false;
-      return originalOpen.apply(this, arguments);
-    };
+  proto.open = function (method, url) {
+    restoreSyntheticXhr(this);
+    const st = this.__biliFixReq || (this.__biliFixReq = {});
+    clearDelay(this);
+    st.method = method;
+    st.url = String(url == null ? '' : url);
+    // B 站播放器仍持有旧清单，每次发分片请求时都会带着旧 URL。open 时按文件名
+    // 查最新地址映射：有就用新签名地址，没有则保持原地址，不改动 Range/请求头。
+    const rewritten = rewriteMediaRequestUrl(st.url);
+    st.rewrittenUrl = rewritten !== st.url ? rewritten : '';
+    st.headers = {};
+    st.range = '';
+    st.aborted = false;
+    st.isFragment = false;
+    st.identity = '';
+    st.cacheKey = '';
+    st.cacheHit = false;
+    if (rewritten !== st.url) {
+      const args = Array.prototype.slice.call(arguments);
+      args[1] = rewritten;
+      return originalOpen.apply(this, args);
+    }
+    return originalOpen.apply(this, arguments);
+  };
 
     proto.setRequestHeader = function (name, value) {
       const st = this.__biliFixReq;
@@ -2801,6 +2946,7 @@
             r: st.range,
             wait: 0,
             cache: true,
+            rw: st.rewrittenUrl ? 1 : 0,
           });
           deliverCachedFragment(xhr, st, url, body, now, entry);
           return;
@@ -3266,134 +3412,330 @@
     }
   }
 
-  // 轻量换源只对普通视频页启用：拿当前视频的 bvid/cid/实际清晰度重新请求
-  // playurl，再把新的 dash 清单交给 core.updateSource()。它只替换流地址，
-  // 不重建内核、不清已有缓冲、不重置播放时间。
+  // 轻量换源只对普通视频页启用：重新请求 playurl 获取新签名地址，然后通过
+  // XHR 地址改写把后续分片请求无缝切到新地址。它不调用 core.updateSource()，
+  // 不替换播放器清单、不清已有缓冲、不重置播放时间，也不改变当前清晰度。
   function isLightReloadSupported() {
     try {
       if (String(pageWindow.location.pathname || '').indexOf('/video/') !== 0) return false;
     } catch (err) {
       return false;
     }
-    return !!(getPlayer() && state.core && typeof state.core.updateSource === 'function');
+    const player = getPlayer();
+    return !!(player && typeof player.getManifest === 'function');
+  }
+
+  function getQualitySnapshot() {
+    const out = { newQ: null, nowQ: null, realQ: null, oldQ: null };
+    try {
+      const player = getPlayer();
+      if (player && typeof player.getQuality === 'function') {
+        const q = player.getQuality();
+        if (typeof q === 'number' && isFinite(q)) {
+          out.newQ = q;
+          out.nowQ = q;
+          out.realQ = q;
+        } else if (q && typeof q === 'object') {
+          const keys = ['newQ', 'nowQ', 'realQ', 'oldQ'];
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (q[key] === undefined || q[key] === null) continue;
+            const value = Number(q[key]);
+            if (isFinite(value)) out[key] = value;
+          }
+        }
+      }
+    } catch (err) {}
+    return out;
+  }
+
+  // 官方请求用 qualityStore.requestQ：自动清晰度时是 0，固定清晰度时是目标档位。
+  // getQuality() 里的 newQ 对应这个目标；不能优先拿 realQ，否则会把“当前实际
+  // 清晰度”当成请求档位，换源后容易落到低档。注意 0 是有效值（自动），不能跳过。
+  function getRequestedQuality(snap) {
+    const s = snap || getQualitySnapshot();
+    if (isFiniteNumber(s.newQ)) return s.newQ;
+    if (isFiniteNumber(s.nowQ)) return s.nowQ;
+    if (isFiniteNumber(s.realQ)) return s.realQ;
+    return 0;
+  }
+
+  function sourceFileKeyFromUrl(url) {
+    const raw = String(url == null ? '' : url).trim();
+    if (!raw) return '';
+    const noHash = raw.split('#')[0];
+    const noQuery = noHash.split('?')[0];
+    return noQuery.split('/').pop() || '';
+  }
+
+  function getCurrentMediaFileKeys() {
+    const out = { video: '', audio: '' };
+    const kernel = getKernel();
+    if (!kernel || typeof kernel.getCurrentPlayURLFor !== 'function') return out;
+    try { out.video = sourceFileKeyFromUrl(kernel.getCurrentPlayURLFor('video')); } catch (err) {}
+    try { out.audio = sourceFileKeyFromUrl(kernel.getCurrentPlayURLFor('audio')); } catch (err) {}
+    return out;
   }
 
   function getLightReloadInfo() {
     const player = getPlayer();
     if (!player || typeof player.getManifest !== 'function') return null;
-    if (!state.core || typeof state.core.updateSource !== 'function') return null;
     let manifest = null;
     try { manifest = player.getManifest(); } catch (err) {}
     if (!manifest) return null;
     const bvid = String(manifest.bvid || '');
     const cid = Number(manifest.cid) || 0;
     if (!bvid || !cid) return null;
-    let qn = 0;
-    try {
-      if (typeof player.getQuality === 'function') {
-        const q = player.getQuality();
-        if (typeof q === 'number' && isFinite(q) && q > 0) {
-          qn = q;
-        } else if (q && typeof q === 'object') {
-          const candidates = [q.realQ, q.nowQ, q.newQ, q.oldQ];
-          for (let i = 0; i < candidates.length; i++) {
-            const value = Number(candidates[i]);
-            if (isFinite(value) && value > 0) {
-              qn = value;
-              break;
-            }
-          }
-        }
-      }
-    } catch (err) {}
-    if (!qn && state.core && typeof state.core.getQualityFor === 'function') {
-      try {
-        const value = Number(state.core.getQualityFor('video'));
-        if (isFinite(value) && value > 0) qn = value;
-      } catch (err) {}
-    }
-    if (!qn) {
-      try {
-        const info = pageWindow.__playinfo__ && pageWindow.__playinfo__.data;
-        if (info && Number(info.quality) > 0) qn = Number(info.quality);
-      } catch (err) {}
-    }
-    return { bvid: bvid, cid: cid, qn: qn || 32 };
+    const quality = getQualitySnapshot();
+    const qn = getRequestedQuality(quality);
+    return { bvid: bvid, cid: cid, qn: qn, quality: quality };
   }
 
-  function triggerLightSourceReload(reason) {
-    if (state.sourceReloadBusy) return false;
+  function fetchJsonWithTimeout(url, timeoutMs) {
+    const fetchFn = pageWindow.fetch || fetch;
+    if (typeof fetchFn !== 'function') return Promise.reject(new Error('当前页面不支持 fetch'));
+    const options = { credentials: 'include', method: 'GET' };
+    let timer = null;
+    try {
+      if (pageWindow.AbortController) {
+        const controller = new pageWindow.AbortController();
+        options.signal = controller.signal;
+        timer = setTimeout(function () {
+          try { controller.abort(); } catch (err) {}
+        }, timeoutMs || 7000);
+      }
+    } catch (err) {}
+    let request;
+    try {
+      request = fetchFn.call(pageWindow, url, options);
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      return Promise.reject(err);
+    }
+    return Promise.resolve(request).then(function (res) {
+      if (!res || !res.ok) {
+        const status = res && res.status ? res.status : '';
+        throw new Error('HTTP ' + (status || '请求失败'));
+      }
+      return res.json();
+    }).then(function (json) {
+      if (timer) clearTimeout(timer);
+      return json;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
+
+  async function getWbiMixinKey() {
     const now = Date.now();
-    if (state.sourceReloadAt && now - state.sourceReloadAt < 30000) return false;
+    if (wbiState.mixinKey && now - wbiState.fetchedAt < 6 * 3600 * 1000) return wbiState.mixinKey;
+    if (wbiState.pending) return wbiState.pending;
+    const pending = (async function () {
+      try {
+        const nav = await fetchJsonWithTimeout('https://api.bilibili.com/x/web-interface/nav', 5000);
+        const wbi = nav && nav.data && nav.data.wbi_img;
+        if (!wbi || !wbi.img_url || !wbi.sub_url) throw new Error('WBI 密钥数据缺失');
+        const imgKey = String(wbi.img_url).split('/').pop().split('.')[0];
+        const subKey = String(wbi.sub_url).split('/').pop().split('.')[0];
+        const raw = imgKey + subKey;
+        let key = '';
+        for (let i = 0; i < WBI_MIXIN_TAB.length; i++) key += raw.charAt(WBI_MIXIN_TAB[i]);
+        if (key.length < 32) throw new Error('WBI 密钥格式异常');
+        wbiState.mixinKey = key.slice(0, 32);
+        wbiState.fetchedAt = Date.now();
+        return wbiState.mixinKey;
+      } catch (err) {
+        throw new Error('WBI 密钥获取失败：' + diagText(err && err.message || err, 120));
+      } finally {
+        if (wbiState.pending === pending) wbiState.pending = null;
+      }
+    })();
+    wbiState.pending = pending;
+    return pending;
+  }
+
+  function encodeWbiParams(params, mixinKey) {
+    const all = Object.assign({}, params, { wts: Math.round(Date.now() / 1000) });
+    const query = Object.keys(all).sort().map(function (key) {
+      const value = String(all[key] == null ? '' : all[key]).replace(/[!'()*]/g, '');
+      return encodeURIComponent(key) + '=' + encodeURIComponent(value);
+    }).join('&');
+    return { query: query, wts: all.wts, w_rid: md5Hex(query + mixinKey) };
+  }
+
+  function buildPlayurlUrl(info, mixinKey) {
+    const params = {
+      bvid: info.bvid,
+      cid: info.cid,
+      qn: info.qn,
+      fnver: 0,
+      fnval: 4048,
+      fourk: 1,
+      from_client: 'BROWSER',
+      is_main_page: 'true',
+      need_fragment: 'false',
+    };
+    const signed = encodeWbiParams(params, mixinKey);
+    return 'https://api.bilibili.com/x/player/wbi/playurl?' + signed.query + '&w_rid=' + signed.w_rid;
+  }
+
+  function sourceDeadlineFromUrl(url) {
+    try {
+      const u = new pageWindow.URL(String(url), pageWindow.location.href);
+      const deadline = Number(u.searchParams.get('deadline'));
+      if (isFinite(deadline) && deadline > 0) return deadline * 1000;
+    } catch (err) {}
+    return 0;
+  }
+
+  function buildSourceUrlMap(dash) {
+    const map = new Map();
+    let deadlineAt = 0;
+    const lists = [
+      { kind: 'video', list: dash && dash.video },
+      { kind: 'audio', list: dash && dash.audio },
+    ];
+    for (let k = 0; k < lists.length; k++) {
+      const kind = lists[k].kind;
+      const list = lists[k].list;
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item) continue;
+        const main = String(item.baseUrl || item.base_url || '');
+        const backups = Array.isArray(item.backupUrl) ? item.backupUrl
+          : (Array.isArray(item.backup_url) ? item.backup_url : []);
+        const candidates = [main].concat(backups.map(function (v) { return String(v || ''); }));
+        const allUrls = candidates.filter(Boolean);
+        for (let j = 0; j < allUrls.length; j++) {
+          const url = allUrls[j];
+          const key = sourceFileKeyFromUrl(url);
+          if (!key) continue;
+          if (!map.has(key)) {
+            map.set(key, {
+              url: main || url,
+              backups: allUrls,
+              kind: kind,
+              quality: Number(item.id) || 0,
+            });
+          }
+          const deadline = sourceDeadlineFromUrl(url);
+          if (deadline && (!deadlineAt || deadline < deadlineAt)) deadlineAt = deadline;
+        }
+      }
+    }
+    return { map: map, deadlineAt: deadlineAt };
+  }
+
+  // 安装新地址前必须确认新清单仍覆盖当前正在播放的视频和音频流；
+  // 如果 B 站返回的清单缺了当前清晰度或当前编码，宁可保留旧地址也不切换，
+  // 避免换源后画质下降或音轨失效。
+  function validateFreshSourceData(info, data) {
+    const dash = data && data.dash;
+    if (!dash || !Array.isArray(dash.video) || !dash.video.length ||
+        !Array.isArray(dash.audio) || !dash.audio.length) {
+      throw new Error('playurl 没有返回可用的 dash 数据');
+    }
+    if (data.cid != null && Number(data.cid) !== Number(info.cid)) {
+      throw new Error('playurl 返回的 cid 不一致');
+    }
+    if (data.bvid && String(data.bvid) !== String(info.bvid)) {
+      throw new Error('playurl 返回的 bvid 不一致');
+    }
+    const built = buildSourceUrlMap(dash);
+    if (!built.map.size) throw new Error('playurl 未返回可用的分片地址');
+    const currentKeys = getCurrentMediaFileKeys();
+    if (currentKeys.video && !built.map.has(currentKeys.video)) {
+      throw new Error('新地址不包含当前视频流：' + diagText(currentKeys.video, 80));
+    }
+    if (currentKeys.audio && !built.map.has(currentKeys.audio)) {
+      throw new Error('新地址不包含当前音频流：' + diagText(currentKeys.audio, 80));
+    }
+    if (!currentKeys.video) {
+      const quality = getQualitySnapshot();
+      const realQ = quality.realQ;
+      if (isFiniteNumber(realQ) && realQ > 0) {
+        const hasQuality = dash.video.some(function (item) {
+          return item && Number(item.id) === realQ;
+        });
+        if (!hasQuality) throw new Error('新地址不包含当前清晰度：' + realQ);
+      }
+    }
+    return built;
+  }
+
+  function rewriteMediaRequestUrl(url) {
+    if (!sourceLinks.map.size || !url) return url;
+    const raw = String(url);
+    const key = sourceFileKeyFromUrl(raw);
+    if (!key) return raw;
+    const entry = sourceLinks.map.get(key);
+    if (!entry || !entry.url || entry.url === raw) return raw;
+    return entry.url;
+  }
+
+  async function performSourceLinkRefresh(info, reason) {
+    const latest = getLightReloadInfo();
+    if (!latest || latest.bvid !== info.bvid || Number(latest.cid) !== Number(info.cid)) {
+      throw new Error('当前视频已切换，取消换源');
+    }
+    const mixinKey = await getWbiMixinKey();
+    const apiUrl = buildPlayurlUrl(info, mixinKey);
+    let json;
+    try {
+      json = await fetchJsonWithTimeout(apiUrl, 8000);
+    } catch (err) {
+      throw new Error('playurl 请求失败：' + diagText(err && err.message || err, 120));
+    }
+    if (!json || json.code !== 0) {
+      throw new Error('playurl 返回错误' + (json && json.code != null ? '（code ' + json.code + '）' : ''));
+    }
+    const current = getLightReloadInfo();
+    if (!current || current.bvid !== info.bvid || Number(current.cid) !== Number(info.cid)) {
+      throw new Error('当前视频已切换，取消换源');
+    }
+    const data = json.data || {};
+    const built = validateFreshSourceData(info, data);
+    sourceLinks.map = built.map;
+    sourceLinks.bvid = info.bvid;
+    sourceLinks.cid = Number(info.cid);
+    sourceLinks.acquiredAt = Date.now();
+    sourceLinks.deadlineAt = built.deadlineAt;
+    sourceLinks.desiredQn = info.qn;
+    sourceLinks.realQ = isFiniteNumber(info.quality && info.quality.realQ) ? info.quality.realQ : 0;
+    sourceLinks.refreshCount += 1;
+    sourceLinks.lastError = '';
+    return { mapped: built.map.size, deadlineAt: built.deadlineAt, quality: Number(data.quality) || 0 };
+  }
+
+  function triggerLightSourceReload(reason, options) {
+    options = options || {};
+    if (sourceLinks.pendingRefresh || state.sourceReloadBusy) return false;
+    const now = Date.now();
+    if (!options.force && state.sourceReloadAt && now - state.sourceReloadAt < 30000) return false;
     if (!isLightReloadSupported()) return false;
     const video = getVideo();
-    const core = state.core;
     const info = getLightReloadInfo();
-    if (!video || !core || !info) return false;
+    if (!video || !info) return false;
     state.sourceReloadAt = now;
     state.sourceReloadBusy = true;
     diag('script', 'light-source-reload', {
       phase: 'start',
+      mode: 'url-rewrite',
       reason: reason || '',
       bvid: info.bvid,
       cid: info.cid,
       qn: info.qn,
+      q: info.quality,
       ct: diagRound(video.currentTime),
       paused: !!video.paused,
     });
-    showStatus((reason || '分片加载失败') + '，正在自动换源…', 'warn', 0);
-    (async function () {
-      let timer = null;
-      let controller = null;
+    showStatus((reason || '分片加载失败') + '，正在刷新播放地址…', 'warn', 0);
+    const pending = (async function () {
+      const startedAt = Date.now();
       try {
-        const fetchFn = pageWindow.fetch || fetch;
-        if (typeof fetchFn !== 'function') throw new Error('当前页面不支持 fetch');
-        const apiUrl = 'https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(info.bvid) +
-          '&cid=' + encodeURIComponent(String(info.cid)) +
-          '&qn=' + encodeURIComponent(String(info.qn)) + '&fnval=4048&fnver=0&fourk=1';
-        const options = { credentials: 'include', method: 'GET' };
-        try {
-          if (pageWindow.AbortController) {
-            controller = new pageWindow.AbortController();
-            options.signal = controller.signal;
-            timer = setTimeout(function () {
-              try { controller.abort(); } catch (err) {}
-            }, 5000);
-          }
-        } catch (err) {}
-        const res = await fetchFn.call(pageWindow, apiUrl, options);
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (!res || !res.ok) throw new Error('playurl 请求失败' + (res && res.status ? '（HTTP ' + res.status + '）' : ''));
-        const json = await res.json();
-        if (!json || json.code !== 0) {
-          throw new Error('playurl 返回错误' + (json && json.code != null ? '（code ' + json.code + '）' : ''));
-        }
-        const data = json.data || {};
-        const dash = data.dash;
-        if (!dash || !Array.isArray(dash.video) || !dash.video.length ||
-            !Array.isArray(dash.audio) || !dash.audio.length) {
-          throw new Error('playurl 没有返回可用的 dash 数据');
-        }
-        if (data.cid != null && Number(data.cid) !== Number(info.cid)) {
-          throw new Error('playurl 返回的 cid 不一致');
-        }
-        if (data.bvid && String(data.bvid) !== String(info.bvid)) {
-          throw new Error('playurl 返回的 bvid 不一致');
-        }
-        const currentPlayer = getPlayer();
-        const currentManifest = currentPlayer && typeof currentPlayer.getManifest === 'function'
-          ? currentPlayer.getManifest() : null;
-        if (!currentManifest || String(currentManifest.bvid) !== info.bvid ||
-            Number(currentManifest.cid) !== Number(info.cid)) {
-          throw new Error('当前视频已切换，取消换源');
-        }
-        const t0 = Date.now();
-        await core.updateSource(dash);
-        const dt = Date.now() - t0;
-        state.sourceReloadBusy = false;
+        const result = await performSourceLinkRefresh(info, reason);
         state.sourceReloadAt = Date.now();
         state.retrySendAt.clear();
         state.retryDoneAt.clear();
@@ -3401,25 +3743,29 @@
         state.retryDialogKeys.clear();
         state.lastUrlExpiredAt = 0;
         state.expiredHintAt = 0;
-        showStatus('已自动换源，继续播放', 'ok', 3000);
         diag('script', 'light-source-reload', {
           phase: 'done',
+          mode: 'url-rewrite',
           reason: reason || '',
           bvid: info.bvid,
           cid: info.cid,
           qn: info.qn,
-          dt: dt,
+          mapped: result.mapped,
+          deadlineAt: result.deadlineAt,
+          dt: Date.now() - startedAt,
           ct: diagRound(video.currentTime),
           paused: !!video.paused,
         });
+        if (!options.silentStatus) showStatus('已无缝换源，继续播放', 'ok', 3000);
+        return { ok: true, mapped: result.mapped, deadlineAt: result.deadlineAt };
       } catch (err) {
-        if (timer) clearTimeout(timer);
-        state.sourceReloadBusy = false;
         state.sourceReloadAt = 0;
         const errText = diagText(err && (err.message || err.msg) || err, 160);
-        warn('轻量换源失败', err);
+        sourceLinks.lastError = errText;
+        warn('无缝换源失败', err);
         diag('script', 'light-source-reload', {
           phase: 'fail',
+          mode: 'url-rewrite',
           reason: reason || '',
           bvid: info.bvid,
           cid: info.cid,
@@ -3427,9 +3773,20 @@
           err: errText,
         });
         showStatus('自动换源失败，继续等待重试', 'error', 5000);
+        return { ok: false, err: errText };
+      } finally {
+        state.sourceReloadBusy = false;
+        if (sourceLinks.pendingRefresh === pending) sourceLinks.pendingRefresh = null;
       }
     })();
+    sourceLinks.pendingRefresh = pending;
     return true;
+  }
+
+  async function awaitSourceLinkRefresh(reason, options) {
+    if (sourceLinks.pendingRefresh) return sourceLinks.pendingRefresh;
+    if (!triggerLightSourceReload(reason, options)) return { ok: false, skipped: true };
+    return sourceLinks.pendingRefresh;
   }
 
   // 手动换源仍走 B 站自己的重入口：player.reloadAccess() 内部是
@@ -4258,8 +4615,11 @@
       retryCurrentFragment,
       triggerSourceReload,
       triggerLightSourceReload,
+      awaitSourceLinkRefresh,
       isLightReloadSupported,
       getLightReloadInfo,
+      sourceLinks,
+      rewriteMediaRequestUrl,
       getKernel,
       applyCoreSettings,
       segmentCacheState,
