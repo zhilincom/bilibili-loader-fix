@@ -2574,7 +2574,7 @@
     }
   }
 
-  function applyCachedSegmentResponse(xhr, st, requestUrl, record, now) {
+  function applyCachedSegmentResponse(xhr, st, requestUrl, record, now, beforeEvents) {
     const bytes = record && record.bytes;
     if (!bytes || !bytes.byteLength) throw new Error('缓存内容为空');
     const headers = {};
@@ -2606,6 +2606,10 @@
     }
     st.cacheHit = true;
     st.sentAt = now || Date.now();
+    // 在派发事件前清理“正在回放缓存”的标记：播放器可能在 load 回调里立刻复用 XHR。
+    if (typeof beforeEvents === 'function') {
+      try { beforeEvents(); } catch (err) {}
+    }
     let total = 0;
     const rangeMatch = /\/(\d+)\s*$/.exec(headers['content-range'] || '');
     if (rangeMatch) total = parseInt(rangeMatch[1], 10) || 0;
@@ -2864,10 +2868,16 @@
       (async function () {
         try {
           if (entry.pending) await entry.pending;
-          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
+          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) {
+            st.cacheReplayInFlight = false;
+            return;
+          }
           if (!segmentCacheIsActive()) throw new Error('缓存已停用');
           const record = await segmentCacheGetRecord(st.cacheKey);
-          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
+          if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) {
+            st.cacheReplayInFlight = false;
+            return;
+          }
           if (!record || !record.bytes) throw new Error('缓存记录不存在');
           entry.ts = Date.now();
           diag('cache', 'hit', {
@@ -2877,10 +2887,16 @@
             totalBytes: segmentCacheState.totalBytes,
             count: segmentCacheState.index.size,
           });
-          applyCachedSegmentResponse(xhr, st, url, record, now);
+          applyCachedSegmentResponse(xhr, st, url, record, now, function () {
+            st.cacheReplayInFlight = false;
+            st.pendingSend = null;
+            if (st.gateWaiter) removeGateWaiter(xhr, st);
+          });
         } catch (err) {
+          st.cacheReplayInFlight = false;
           if (st.aborted || st.rid !== rid || xhr.__biliFixReq !== st) return;
           restoreSyntheticXhr(xhr);
+          st.pendingSend = null;
           st.cacheHit = false;
           diag('cache', 'replay-fail', {
             rid: rid,
@@ -2951,6 +2967,12 @@
           st.pendingSend = null;
           st.deferredOpen = false;
           st.reopenOnRelease = false;
+          continue;
+        }
+        if (st.cacheReplayInFlight) {
+          // 这个请求正在直接回放本地缓存，不能再同时用网络发一次；
+          // 缓存失败时它自己会根据闸门状态决定继续等待还是用新地址发送。
+          diag('xhr', 'gate-release-cache-pending', { rid: st.rid, id: st.identity });
           continue;
         }
         openHeldRequest(xhr, st);
@@ -3080,6 +3102,7 @@
       st.identity = '';
       st.cacheKey = '';
       st.cacheHit = false;
+      st.cacheReplayInFlight = false;
       st.deferredOpen = false;
       st.reopenOnRelease = false;
       st.nativeOpened = false;
@@ -3161,6 +3184,32 @@
         st.pendingSend = { body: body };
         if (!st.deferredOpen && st.nativeOpened) st.reopenOnRelease = true;
         addGateWaiter(xhr, st);
+        // 本地缓存不依赖旧链接，没必要等新地址刷新：命中就直接回放。
+        if (st.cacheKey && segmentCacheIsActive()) {
+          const cachedEntry = segmentCacheState.index.get(st.cacheKey);
+          if (cachedEntry) {
+            st.cacheReplayInFlight = true;
+            diag('cache', 'gate-hit', {
+              rid: st.rid,
+              id: st.identity,
+              bytes: cachedEntry.size || 0,
+            });
+            deliverCachedFragment(xhr, st, url, body, Date.now(), cachedEntry, function () {
+              if (!st || st.aborted) return;
+              st.cacheReplayInFlight = false;
+              st.pendingSend = st.pendingSend || { body: body };
+              const g = sourceLinks.gate;
+              if (g && g.active) {
+                // 缓存回放失败且闸门还没完成：重新登记等待，后续放行再发。
+                addGateWaiter(xhr, st);
+                return;
+              }
+              // 闸门已成功放行（或已关闭）：用当前映射直接完成这次网络请求。
+              openHeldNetworkRequest(xhr, st, body, true);
+            });
+            return;
+          }
+        }
         diag('xhr', 'gate-hold', {
           rid: st.rid,
           id: st.identity,
@@ -3219,6 +3268,7 @@
         }
         if (st.gateWaiter) removeGateWaiter(xhr, st);
         st.aborted = true;
+        st.cacheReplayInFlight = false;
         st.pendingSend = null;
         st.deferredOpen = false;
         st.reopenOnRelease = false;
@@ -4343,7 +4393,13 @@
   function startWatchdog(video) {
     stopWatchdog();
     const startedAt = Date.now();
+    // 用户手动暂停期间冻结超时计时；只有脚本选择“暂停等待”时才继续计时。
+    let waitedMs = 0;
+    let lastTickAt = startedAt;
     state.watchdog = setInterval(() => {
+      const now = Date.now();
+      const tickDelta = now - lastTickAt;
+      lastTickAt = now;
       if (!state.pendingGap) {
         stopWatchdog();
         return;
@@ -4355,10 +4411,14 @@
       }
       const gap = state.pendingGap;
       const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
+      const pausedByUser = !!currentVideo.paused && !state.gapPausedByScript;
+      if (!pausedByUser) waitedMs += Math.max(0, tickDelta);
       if (diagState.enabled && diagThrottle('watchdog', 1500)) {
         diag('script', 'watchdog', Object.assign({
           why: 'wait',
           startedAgo: Date.now() - startedAt,
+          waitedMs: Math.round(waitedMs),
+          paused: pausedByUser,
           wf: diagRound(watchFrom),
         }, diagSnapshot()), true);
       }
@@ -4374,13 +4434,19 @@
       // 会立刻 prefetchPlayUrl 换新地址，再用 updateSource 轻量换源并保留缓冲；
       // 这里不主动调 reloadAccess（它会重建内核、把进度归零），只提示正在等换源。
       const expiredRecently = state.lastUrlExpiredAt && Date.now() - state.lastUrlExpiredAt < 8000;
-      if (expiredRecently && Date.now() - startedAt > 4000 && !state.expiredHintAt) {
+      if (!pausedByUser && expiredRecently && Date.now() - startedAt > 4000 && !state.expiredHintAt) {
         state.expiredHintAt = Date.now();
         showStatus('分片地址已失效，等待播放器自动换源…', 'warn', 5000);
       }
-      if (Date.now() - startedAt > config.waitTimeout * 1000) {
+      if (!pausedByUser && waitedMs > config.waitTimeout * 1000) {
         stopWatchdog();
-        diag('script', 'watchdog', { why: 'timeout', startedAgo: Date.now() - startedAt, wf: diagRound(watchFrom), snap: diagSnapshotLight() });
+        diag('script', 'watchdog', {
+          why: 'timeout',
+          startedAgo: Date.now() - startedAt,
+          waitedMs: Math.round(waitedMs),
+          wf: diagRound(watchFrom),
+          snap: diagSnapshotLight(),
+        });
         showWaitTimeoutDialog(currentVideo);
       }
     }, 500);
