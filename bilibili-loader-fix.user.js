@@ -94,6 +94,7 @@
     player: null,               // pageWindow.player
     pendingGap: null,           // { from, to, at, reason }
     wasPlaying: false,
+    gapPausedByScript: false,   // 只有用户选择“暂停等待”时脚本才主动暂停并负责恢复
     watchdog: null,
     nudgeTimer: null,
     lastNudgeAt: 0,
@@ -129,7 +130,6 @@
     audioUpdateTimer: null,
     audioGapTimer: null,
     audioGapCandidate: null,
-    paddingDialogAt: 0,
     fullscreenHidden: false,
     lastFullscreenState: null,
     ui: { bar: null, panel: null, dialog: null },
@@ -3403,7 +3403,9 @@
     if (!hasVideo && !hasAudio && !(buffered && buffered.length > 0)) return;
 
     const current = video.currentTime;
-    const audioMissing = hasAudio && !getRangeInfo(audioSb, current);
+    // 只要当前视频所属 MediaSource 有音频 SourceBuffer，就算音频轨存在；
+    // 音频缓冲完全为空同样属于缺失（不能因为 hasAudio 为 false 就跳过判断）。
+    const audioMissing = !!audioSb && !getRangeInfo(audioSb, current);
     const videoMissing = video.readyState < 3;
     if (!audioMissing && !videoMissing) {
       state.audioGapCandidate = null;
@@ -3442,24 +3444,10 @@
     if (diagThrottle('padding-frames', 500)) {
       diag('core', 'padding-frames', { start: diagRound(start), end: diagRound(end), mediaType: event.mediaType });
     }
-    const video = getVideo();
-    if (!video || state.pendingGap) return;
-    if (video.currentTime < start - 1 || video.currentTime > end + 1) return;
-    if (Date.now() - state.paddingDialogAt < 10000) return;
-    state.paddingDialogAt = Date.now();
-    // 不再因为音频被静音填充而暂停视频；只提示用户，可以选择跳过缺失段。
-    showStatus('音频空洞已被静音填充', 'warn', 0);
-    enqueueDialog({
-      title: '音频中断已被填充',
-      message: '播放器用静音填充了一段缺失的音频（' + fmtTime(start) + ' - ' + fmtTime(end) + '）。\n可以继续观看，或跳过这一段。',
-      buttons: [
-        { text: '知道了', value: 'ok', primary: true },
-        { text: '跳过这一段', value: 'skip' },
-      ],
-    }).then(function (choice) {
-      if (choice === 'skip') skipGap(video);
-      else if (choice === 'ok') showStatus(defaultStatusText(), 'ok', 0);
-    });
+    // B 站只在缺口位于播放位置至少 3 秒之后时才自动静音填充（最多 5 秒）；
+    // 填充完成时播放位置还没到缺口，不能拿它当“当前缺口已恢复”或弹窗打扰。
+    // 这里只记录诊断；真正播放到缺口时由缓冲是否连续决定是否等待/恢复。
+    log('音频缺口已被静音填充', { start, end });
   }
 
   function shouldBlockGapSeek(video, target) {
@@ -3492,13 +3480,19 @@
   // 加载等待期间不暂停视频（历史函数名和诊断事件名 script/pause-gap 沿用旧名）；
   // 视频由浏览器自然缓冲，只有已经处于等待时 currentTime hook 才拦下跳段 seek。
   // 只有用户手动选择“暂停等待”或执行重入口换源时，才会主动暂停视频。
-  function pauseForGap(video, reason, target, media, watchFrom) {
+  function pauseForGap(video, reason, target, media, watchFrom, pausedByScript) {
     if (!video) return;
     const now = Date.now();
     if (state.pendingGap && now - state.pendingGap.at < 1500) {
       // 短时间内重复触发，只补充目标位置
       if (isFiniteNumber(target) && !isFiniteNumber(state.pendingGap.to)) {
         state.pendingGap.to = target;
+      }
+      if (pausedByScript) {
+        // 已经在等待时用户又明确选择“暂停等待”：记录为脚本主动暂停，
+        // 恢复时只对这种等待负责自动播放。
+        state.gapPausedByScript = true;
+        state.wasPlaying = !video.paused;
       }
       return;
     }
@@ -3514,6 +3508,9 @@
     // 每次新的等待都允许重新提示一次「正在等换源」。
     state.expiredHintAt = 0;
     state.wasPlaying = !video.paused;
+    // 自然等待不主动暂停，恢复时不能调用 play()，否则会覆盖用户手动暂停。
+    // 只有“暂停等待”这条手动路径才需要脚本在补齐后主动恢复播放。
+    state.gapPausedByScript = !!pausedByScript;
     bumpStat('waits');
     diag('script', 'pause-gap', Object.assign({
       why: state.pendingGap.reason,
@@ -3526,6 +3523,17 @@
     showStatus(reason || '检测到未加载片段，等待加载', 'warn', 5000);
     nudgeReload(video);
     startWatchdog(video);
+  }
+
+  function resumeGapPlayback(video) {
+    const shouldPlay = state.gapPausedByScript && state.wasPlaying;
+    state.gapPausedByScript = false;
+    state.wasPlaying = false;
+    // 只有脚本主动暂停的等待才由脚本恢复播放；自然等待期间用户自己按的暂停
+    // 必须保持暂停。此时视频若已在播放，也无需再调用 play()。
+    if (shouldPlay && video && video.paused) {
+      video.play().catch(() => {});
+    }
   }
 
   function nudgeReload(video) {
@@ -4223,6 +4231,8 @@
       /* ignore */
     }
     state.pendingGap = null;
+    state.wasPlaying = false;
+    state.gapPausedByScript = false;
     stopWatchdog();
     showStatus((reason || '分片地址可能已失效') + '，正在换源重新加载…', 'warn', 0);
     diag('script', 'source-reload', { phase: 'start', reason: reason || '', force: !!force, resumeAt: diagRound(resumeAt), wasPlaying: wasPlaying });
@@ -4255,6 +4265,7 @@
           watchFrom: resumeAt,
         };
         state.wasPlaying = true;
+        state.gapPausedByScript = false;
         startWatchdog(v);
       }
     };
@@ -4300,14 +4311,12 @@
           wf: diagRound(watchFrom),
         }, diagSnapshot()), true);
       }
-      if (isGapRangeReady(currentVideo, watchFrom)) {
+      if (isPendingGapBuffered(currentVideo)) {
         stopWatchdog();
         state.pendingGap = null;
         diag('script', 'watchdog', { why: 'recovered', startedAgo: Date.now() - startedAt, wf: diagRound(watchFrom) });
         showStatus('片段已加载，继续播放', 'ok', 3000);
-        if (state.wasPlaying) {
-          currentVideo.play().catch(() => {});
-        }
+        resumeGapPlayback(currentVideo);
         return;
       }
       // 分片返回 403/404 说明地址已失效。官方的软恢复（recoveryAtom.resume）
@@ -4337,7 +4346,12 @@
     const gap = state.pendingGap;
     if (!gap) return false;
     const watchFrom = isFiniteNumber(gap.watchFrom) ? gap.watchFrom : gap.from;
-    return isGapRangeReady(video, watchFrom);
+    if (isGapRangeReady(video, watchFrom)) return true;
+    // 自然等待不主动暂停，播放位置可能已经越过原缺口、进入后面的缓冲区间。
+    // 此时当前播放位置已经连续有音视频数据，不应继续盯着旧缺口等待到超时。
+    const current = video && video.currentTime;
+    return isFiniteNumber(current) && current > watchFrom + 0.2 &&
+      isGapRangeReady(video, current);
   }
 
   // 恢复要求从缺口起点开始连续有数据，不能只看带大容差的单点：
@@ -4389,6 +4403,7 @@
     stopWatchdog();
     state.pendingGap = null;
     state.wasPlaying = false;
+    state.gapPausedByScript = false;
     state.allowSeekOnce = false;
   }
 
@@ -4414,6 +4429,8 @@
     target = Math.max(0, Math.min(target + 0.05, duration - 0.1));
     diag('script', 'skip-gap', { from: diagRound(current), to: diagRound(target), media: gap && gap.media });
     state.pendingGap = null;
+    state.wasPlaying = false;
+    state.gapPausedByScript = false;
     state.allowSeekOnce = true;
     stopWatchdog();
     try {
@@ -4582,9 +4599,9 @@
         const v = getVideo();
         if (v) {
           // 自动等待不再暂停视频；这里用户明确选择了“暂停等待”，才真正暂停。
-          // 先登记等待状态（此时视频还在播放，wasPlaying=true），再暂停；
-          // 片段加载完成后 watchdog 会按原来的播放意图自动恢复播放。
-          pauseForGap(v, '已暂停，等待片段加载', null);
+          // 先登记等待状态并标记为“脚本主动暂停”（此时视频还在播放，wasPlaying=true），
+          // 再暂停；片段加载完成后 watchdog 会恢复播放。自然等待不会设置该标记。
+          pauseForGap(v, '已暂停，等待片段加载', null, null, null, true);
           try { v.pause(); } catch (err) {}
         }
       }
@@ -4707,7 +4724,7 @@
         stopWatchdog();
         state.pendingGap = null;
         showStatus('片段已加载，继续播放', 'ok', 3000);
-        if (state.wasPlaying) video.play().catch(() => {});
+        resumeGapPlayback(video);
       }
       return;
     }
@@ -4745,7 +4762,7 @@
       stopWatchdog();
       state.pendingGap = null;
       showStatus('片段已加载，继续播放', 'ok', 3000);
-      if (state.wasPlaying) video.play().catch(() => {});
+      resumeGapPlayback(video);
     }
   }
 
@@ -4765,7 +4782,7 @@
       stopWatchdog();
       state.pendingGap = null;
       showStatus('片段已加载，继续播放', 'ok', 3000);
-      if (state.wasPlaying) video.play().catch(() => {});
+      resumeGapPlayback(video);
     }
   }
 
