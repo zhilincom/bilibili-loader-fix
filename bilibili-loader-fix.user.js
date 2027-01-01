@@ -2955,6 +2955,28 @@
 
     function openHeldRequest(xhr, st) {
       if (!st || st.aborted) return;
+      // 闸门放行后同样先查本页缓存：本地缓存不依赖旧链接，能在新地址还没覆盖
+      // 该文件或网络较慢时直接给播放器返回数据，也不能跳过缓存写入。
+      if (st.pendingSend && st.cacheKey && segmentCacheIsActive()) {
+        const entry = segmentCacheState.index.get(st.cacheKey);
+        if (entry) {
+          const body = st.pendingSend.body;
+          st.pendingSend = null;
+          st.deferredOpen = false;
+          st.reopenOnRelease = false;
+          diag('xhr', 'send', {
+            rid: st.rid,
+            id: st.identity,
+            u: diagUrl(st.url),
+            r: st.range,
+            wait: 0,
+            cache: true,
+            rw: st.rewrittenUrl ? 1 : 0,
+          });
+          deliverCachedFragment(xhr, st, st.url, body, Date.now(), entry);
+          return;
+        }
+      }
       const finalUrl = rewriteMediaRequestUrl(st.url);
       if (!finalUrl || finalUrl === st.url) {
         // 刷新后的新清单没有覆盖这个文件：绝不能退回旧有效期链接。
@@ -3115,6 +3137,11 @@
       st.sentAt = 0;
       st.cacheHit = false;
       st.cacheKey = '';
+      // 缓存键必须在闸门分支之前算好：被闸门延迟的请求放行后也要走缓存命中
+      // 判断，并在网络响应成功后写入缓存。
+      if (segmentCacheIsActive() && String(st.method || 'GET').toUpperCase() === 'GET') {
+        st.cacheKey = segmentCacheKeyFor(st.identity);
+      }
 
       const gate = sourceLinks.gate;
       if (gate && gate.active) {
@@ -3139,9 +3166,6 @@
         return;
       }
 
-      if (segmentCacheIsActive() && String(st.method || 'GET').toUpperCase() === 'GET') {
-        st.cacheKey = segmentCacheKeyFor(st.identity);
-      }
       if (st.cacheKey) {
         const entry = segmentCacheState.index.get(st.cacheKey);
         if (entry) {
@@ -3747,6 +3771,11 @@
     return pending;
   }
 
+  function invalidateWbiMixinKey() {
+    wbiState.mixinKey = '';
+    wbiState.fetchedAt = 0;
+  }
+
   function encodeWbiParams(params, mixinKey) {
     const all = Object.assign({}, params, { wts: Math.round(Date.now() / 1000) });
     const query = Object.keys(all).sort().map(function (key) {
@@ -4090,13 +4119,23 @@
     if (!latest || latest.bvid !== info.bvid || Number(latest.cid) !== Number(info.cid)) {
       throw new Error('当前视频已切换，取消换源');
     }
-    const mixinKey = await getWbiMixinKey();
-    const apiUrl = buildPlayurlUrl(info, mixinKey);
-    let json;
-    try {
-      json = await fetchJsonWithTimeout(apiUrl, 8000);
-    } catch (err) {
-      throw new Error('playurl 请求失败：' + diagText(err && err.message || err, 120));
+    async function requestPlayurl() {
+      const mixinKey = await getWbiMixinKey();
+      const apiUrl = buildPlayurlUrl(info, mixinKey);
+      try {
+        return await fetchJsonWithTimeout(apiUrl, 8000);
+      } catch (err) {
+        throw new Error('playurl 请求失败：' + diagText(err && err.message || err, 120));
+      }
+    }
+    let json = await requestPlayurl();
+    if (!json || json.code !== 0) {
+      // WBI 密钥可能已轮换（B 站接口错误时不会自动换新密钥）；
+      // 清掉内存缓存，重新取密钥后只重试一次，仍失败再按原逻辑报错。
+      const firstCode = json && json.code != null ? json.code : 0;
+      invalidateWbiMixinKey();
+      diag('script', 'wbi-key-retry', { code: firstCode });
+      json = await requestPlayurl();
     }
     if (!json || json.code !== 0) {
       throw new Error('playurl 返回错误' + (json && json.code != null ? '（code ' + json.code + '）' : ''));
@@ -4874,7 +4913,18 @@
     pageDocument.addEventListener('webkitfullscreenchange', onFullscreenChange);
     // B 站部分 CSS 全屏场景不触发 fullscreenchange，用 resize 兜底。
     pageWindow.addEventListener('resize', onFullscreenChange);
-    pageWindow.addEventListener('pagehide', cleanup, { once: true });
+    const onPageHideCleanup = function (event) {
+      if (event && event.persisted) {
+        // 页面只是进入前进/后退缓存被冻结，返回时不会重新执行脚本；
+        // 这里做永久清理会让恢复后的缺口检测、watchdog 和缓存全部失效。
+        diag('page', 'pagehide-persisted', { cleanup: 'skipped' });
+        diagFlush();
+        return;
+      }
+      pageWindow.removeEventListener('pagehide', onPageHideCleanup);
+      cleanup();
+    };
+    pageWindow.addEventListener('pagehide', onPageHideCleanup);
   }
 
   function onFullscreenChange() {
@@ -4995,7 +5045,12 @@
       checkSegmentCacheScope();
     }, 1000);
 
-    pageWindow.addEventListener('pagehide', () => clearInterval(videoTimer), { once: true });
+    const stopVideoTimer = function (event) {
+      if (event && event.persisted) return;
+      clearInterval(videoTimer);
+      pageWindow.removeEventListener('pagehide', stopVideoTimer);
+    };
+    pageWindow.addEventListener('pagehide', stopVideoTimer);
 
     // 方便高级用户在控制台调试。
     pageWindow.__biliFix = {

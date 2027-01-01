@@ -223,7 +223,7 @@ B 站播放器自带的恢复分两级：
 
 官方自己的软恢复保留缓冲，但要等播放器把它自己的重试次数耗尽（默认 10 次）并判定失败后才会触发。为了让地址过期或 CDN 线路失效时更早换到新地址，脚本在第一次重试也失败后自动使用“无缝改址换源”：
 
-1. 仅对普通 `/video/` 页面启用。从 `player.getManifest()` 取当前 `bvid`、`cid`，从 `player.getQuality()` 取用户请求的目标清晰度 `newQ`（对应官方的 `requestQ`；0 表示自动，不能优先取 `realQ`）。先请求 `/x/web-interface/nav` 取 WBI 密钥，再请求带 `w_rid`/`wts` 签名的 `https://api.bilibili.com/x/player/wbi/playurl`（带页面登录凭据 `credentials: include`）。登录态、大会员高清晰度以及番剧/课堂等页面类型尚未完整验证；不支持的页面不会自动换源。
+1. 仅对普通 `/video/` 页面启用。从 `player.getManifest()` 取当前 `bvid`、`cid`，从 `player.getQuality()` 取用户请求的目标清晰度 `newQ`（对应官方的 `requestQ`；0 表示自动，不能优先取 `realQ`）。先请求 `/x/web-interface/nav` 取 WBI 密钥，再请求带 `w_rid`/`wts` 签名的 `https://api.bilibili.com/x/player/wbi/playurl`（带页面登录凭据 `credentials: include`）。如果接口返回错误码（可能是 WBI 密钥已轮换），脚本会清掉内存里的旧密钥、重新取一次密钥并重试 `playurl` 一次，仍失败才报错（诊断事件 `script/wbi-key-retry`）。登录态、大会员高清晰度以及番剧/课堂等页面类型尚未完整验证；不支持的页面不会自动换源。
 2. 校验 `code === 0`、`cid`/`bvid` 与当前视频一致、`dash.video`/`dash.audio` 非空，并用内核 `getCurrentPlayURLFor()` 核对新清单文件名仍覆盖当前正在播放的视频和音频流（拿不到当前 URL 时退回检查当前清晰度档位是否存在）。任一项不满足就拒绝切换，保留旧地址，避免换源后清晰度下降或音轨失效。
 3. 校验通过后，按媒体文件名（如 `137649199_da2-1-100022.m4s`）建立「旧文件名 → 新签名 baseUrl」映射，只替换后续分片 XHR 在 `open()` 时使用的地址；**不调用 `core.updateSource()`**，不替换播放器清单、不重建内核、不清缓冲、不 seek、不暂停、不改变清晰度。已经在下载的旧请求允许完成，新请求直接走新地址；缓存键仍使用文件名 + Range，不受域名/签名变化影响。
 4. 换源期间的重试事件不计数；成功后清空旧重试计数，地址失效提示也一并清掉。30 秒内只自动触发一次；30 秒内的失败重试视为「换源后的重试」，继续累计到页面内上限再弹窗。
@@ -235,9 +235,9 @@ B 站播放器自带的恢复分两级：
 
 - **作用**：在 MSE 内存缓冲和浏览器 HTTP 缓存之外，脚本把当前页面成功下载的视频/音频分片额外存进 IndexedDB，用于本页内回退或拖动到之前播放过的片段。它只是缓存已下载内容，不是离线下载，刷新或关闭页面后失效。
 - **写入**：成功返回 `200`/`206` 且 `responseType === 'arraybuffer'` 的 `.m4s` XHR 响应，在回传播放器的同时复制字节，并把 `Content-Type`、`Content-Range`、`Content-Length`、`Accept-Ranges` 等响应头一起保存；写入异步进行，不阻塞播放器当前的回调。
-- **命中**：再次请求同一分片时，脚本在 XHR `send()` 阶段用「当前会话 ID + 文件名 + 归一化后的 Range」查找缓存（不含 CDN 域名、query 和签名参数，换 CDN/地址不影响命中）。命中时从 IndexedDB 取出字节，把 `status`、`statusText`、`responseURL`、`response`、`getResponseHeader()` 等属性模拟成一个 `206 Partial Content` 的 XHR 响应，再派发 `readystatechange`、`load`、`loadend` 事件；不调用原生 `send()`，服务器请求次数不增加。播放器仍会把这批字节 append 进 SourceBuffer，所以只是省掉下载/地址等待，不改变内存缓冲窗口。若该分片的磁盘写入尚未完成，命中会等写入完成后再回放。
+- **命中**：再次请求同一分片时，脚本在 XHR `send()` 阶段用「当前会话 ID + 文件名 + 归一化后的 Range」查找缓存（不含 CDN 域名、query 和签名参数，换 CDN/地址不影响命中）。命中时从 IndexedDB 取出字节，把 `status`、`statusText`、`responseURL`、`response`、`getResponseHeader()` 等属性模拟成一个 `206 Partial Content` 的 XHR 响应，再派发 `readystatechange`、`load`、`loadend` 事件；不调用原生 `send()`，服务器请求次数不增加。播放器仍会把这批字节 append 进 SourceBuffer，所以只是省掉下载/地址等待，不改变内存缓冲窗口。若该分片的磁盘写入尚未完成，命中会等写入完成后再回放。被过期地址闸门延迟、随后放行的分片请求也会先查缓存，网络响应返回后照常写入缓存。
 - **容量**：设置面板可配置上限（默认 **512 MB**，范围 **32–4096 MB**）。超过上限时按最久未使用优先淘汰（同时删除 IndexedDB 记录和内存索引）；单条分片大于上限时不缓存。面板还有「清空本页缓存」按钮。
-- **生命周期**：每次页面加载生成一个新会话 ID 并记在 `sessionStorage`。正常刷新时由新页面删除上一会话；关闭/跳转时 `pagehide` 尽力删除当前会话；另外用 Web Locks API 标记活跃标签页，新页面启动时清扫已无活跃锁的崩溃残留。浏览器不支持 Web Locks 时，新页面会清扫其它会话（其它标签页只是缓存失效，不影响正常播放）。切换视频（`bvid` 或 `p` 参数变化）时清掉旧视频的缓存。强杀进程或崩溃时无法保证瞬间清理完成，残留会在下次打开 B 站页面时清扫。
+- **生命周期**：每次页面加载生成一个新会话 ID 并记在 `sessionStorage`。正常刷新时由新页面删除上一会话；关闭/跳转时 `pagehide` 尽力删除当前会话；另外用 Web Locks API 标记活跃标签页，新页面启动时清扫已无活跃锁的崩溃残留。浏览器不支持 Web Locks 时，新页面会清扫其它会话（其它标签页只是缓存失效，不影响正常播放）。切换视频（`bvid` 或 `p` 参数变化）时清掉旧视频的缓存。若页面进入浏览器的前进/后退缓存（`pagehide` 的 `persisted=true`），脚本不做永久清理，返回页面后轮询、等待检查和缓存继续使用；只有真正关闭/离开页面才清理。强杀进程或崩溃时无法保证瞬间清理完成，残留会在下次打开 B 站页面时清扫。
 - **范围与降级**：只拦截 XHR（当前 B 站点播分片走 XHRLoader）；只缓存 `arraybuffer` 的 `.m4s` 响应。若播放器以后改走 fetch/P2P/NC 下载、浏览器禁用 IndexedDB 或配额不足，缓存自动不生效或使用网络请求，不影响正常播放；缓存开关关闭后立即停用并清空当前会话缓存。
 
 ### 附加能力：全屏隐藏、统计和油猴菜单
@@ -384,14 +384,14 @@ window.__biliFix.showRetryDialog(
 | 类别 `c` | 采集内容 |
 | --- | --- |
 | `session` | 脚本版本、页面地址（去参数）、UA、窗口大小、配置、当时统计 |
-| `page` | `visibilitychange` / `pageshow` / `pagehide` / `freeze` / `resume` / `focus` / `blur` |
+| `page` | `visibilitychange` / `pageshow` / `pagehide` / `pagehide-persisted`（进入前进/后退缓存、跳过清理）/ `freeze` / `resume` / `focus` / `blur` |
 | `video` | `play` / `pause` / `playing` / `waiting` / `stalled` / `seeking` / `seeked` / `ended` / `loadedmetadata` / `ratechange` / `error` 等；`timeupdate`、`progress` 节流采样 |
 | `core` | dash 内核事件：`frag-start` / `frag-done` / `frag-abandon` / `frag-error`、`buffer-stalled`、`buffer-loaded`、`playback-waiting` / `playing` / `paused`、`predict-seek`、`jump-gap`、`split-gap`、`padding-frames`、`stream-init`、`error` |
 | `xhr` | 每个分片的发送（`send` / `sent`，含是否被节流排队及 `rw` 是否改写地址）、回调执行（`callback` / `cb-run`，含延迟时间）、请求结果（`result` 含状态码、耗时、`Content-Range`/`Content-Length`/`Content-Type`（字段 `mime`）、响应字节数；`done` 含状态码、耗时、字节数）、`abort`（**附调用栈**，能看出是谁取消了请求）、地址闸门（`gate-defer` / `gate-hold` / `gate-open`） |
 | `cache` | 本页分片磁盘缓存：`ready`（就绪）、`store`（写入，含文件标识/字节数/总量/条数）、`hit`（命中回放）、`replay-fail`（回放失败改走网络）、`evict`（超限淘汰）、`sweep`（清理遗留会话）、`clear`（手动/配置关闭/刷新清理）、`scope-change`（切换视频清空缓存）、`error` |
 | `retry` | 每次 `requestRetryed` 的原始 `retryTimes`、`status`、`code`、`effective`（是否计入有效重试）、`cnt`（当前有效计数），并平铺当时的快照：`ct`、`rs`、`paused`、`em`（video.buffered）、`vsb`、`asb`、`k`（内核 `bufV`/`bufA`/`loadV`/`loadA`/`urlV`/`urlA` 等） |
 | `sb` | SourceBuffer `add`（含所属 MediaSource 编号 `ms`）/ `appendBuffer`（字节数、抛错）/ `updateend`（耗时、当前 buffered）/ `remove` / `abort` / `error` |
-| `script` | 脚本动作：`pause-gap`（进入等待状态；事件名沿用旧名，现在不暂停视频）、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`（手动重入口换源，start/resumed/fail）、`light-source-reload`（自动无缝换源，start/done/fail，mode: url-rewrite，含耗时、清晰度、播放时间、是否暂停、错误）、`auto-source-reload`（自动换源决策，mode: url-rewrite）、`reset-gap`、`link-gate`（过期播放地址闸门：start / released / fail / abandoned）、`link-gate-unmapped`、`source-scope-reset` |
+| `script` | 脚本动作：`pause-gap`（进入等待状态；事件名沿用旧名，现在不暂停视频）、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`（手动重入口换源，start/resumed/fail）、`light-source-reload`（自动无缝换源，start/done/fail，mode: url-rewrite，含耗时、清晰度、播放时间、是否暂停、错误）、`wbi-key-retry`（playurl 返回错误后清 WBI 密钥重试一次，含错误码）、`auto-source-reload`（自动换源决策，mode: url-rewrite）、`reset-gap`、`link-gate`（过期播放地址闸门：start / released / fail / abandoned）、`link-gate-unmapped`、`source-scope-reset` |
 | `dialog` | 重试弹窗 / 超时弹窗的显示与用户选择；片段加载成功后自动关闭过期重试弹窗记为 `auto-dismiss` |
 | `health` | 每 5 秒一次的状态快照：`v`（currentTime / paused / readyState / networkState / seeking / ended / duration / rate / buffered）、`vsb`、`asb`（当前视频所属 MediaSource 的视频/音频 SourceBuffer 缓冲）、`k`（内核缓冲、是否在加载、当前 CDN URL、当前缓冲目标 `stable`/`top`/`long`）、`gap`、`stats` |
 | `user` | 用户点击进度条 / 方向键的 seek 意图 |
