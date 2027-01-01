@@ -2859,7 +2859,7 @@
       return originalSend.call(xhr, body);
     }
 
-    function deliverCachedFragment(xhr, st, url, body, now, entry) {
+    function deliverCachedFragment(xhr, st, url, body, now, entry, onFail) {
       const rid = st.rid;
       (async function () {
         try {
@@ -2887,6 +2887,10 @@
             id: st.identity,
             err: diagText(err && err.message || err, 120),
           });
+          if (typeof onFail === 'function') {
+            onFail(err);
+            return;
+          }
           kickNetworkSend(xhr, st, body, Date.now());
         }
       })();
@@ -2953,30 +2957,7 @@
       }
     }
 
-    function openHeldRequest(xhr, st) {
-      if (!st || st.aborted) return;
-      // 闸门放行后同样先查本页缓存：本地缓存不依赖旧链接，能在新地址还没覆盖
-      // 该文件或网络较慢时直接给播放器返回数据，也不能跳过缓存写入。
-      if (st.pendingSend && st.cacheKey && segmentCacheIsActive()) {
-        const entry = segmentCacheState.index.get(st.cacheKey);
-        if (entry) {
-          const body = st.pendingSend.body;
-          st.pendingSend = null;
-          st.deferredOpen = false;
-          st.reopenOnRelease = false;
-          diag('xhr', 'send', {
-            rid: st.rid,
-            id: st.identity,
-            u: diagUrl(st.url),
-            r: st.range,
-            wait: 0,
-            cache: true,
-            rw: st.rewrittenUrl ? 1 : 0,
-          });
-          deliverCachedFragment(xhr, st, st.url, body, Date.now(), entry);
-          return;
-        }
-      }
+    function openHeldNetworkRequest(xhr, st, body, sendNow) {
       const finalUrl = rewriteMediaRequestUrl(st.url);
       if (!finalUrl || finalUrl === st.url) {
         // 刷新后的新清单没有覆盖这个文件：绝不能退回旧有效期链接。
@@ -3028,15 +3009,46 @@
           rw: st.rewrittenUrl ? 1 : 0,
           holdMs: st.gateStartedAt ? Date.now() - st.gateStartedAt : -1,
         });
-        if (st.pendingSend) {
-          const body = st.pendingSend.body;
-          st.pendingSend = null;
-          kickNetworkSend(xhr, st, body, Date.now());
-        }
+        st.pendingSend = null;
+        if (sendNow) kickNetworkSend(xhr, st, body, Date.now());
       } catch (err) {
         warn('放行被拦截分片失败', err);
         st.pendingSend = null;
       }
+    }
+
+    function openHeldRequest(xhr, st) {
+      if (!st || st.aborted) return;
+      const sendNow = !!st.pendingSend;
+      const body = sendNow ? st.pendingSend.body : undefined;
+      // 闸门放行后同样先查本页缓存：本地缓存不依赖旧链接，能在新地址还没覆盖
+      // 该文件或网络较慢时直接给播放器返回数据，也不能跳过缓存写入。
+      if (sendNow && st.cacheKey && segmentCacheIsActive()) {
+        const entry = segmentCacheState.index.get(st.cacheKey);
+        if (entry) {
+          st.pendingSend = null;
+          st.deferredOpen = false;
+          st.reopenOnRelease = false;
+          diag('xhr', 'send', {
+            rid: st.rid,
+            id: st.identity,
+            u: diagUrl(st.url),
+            r: st.range,
+            wait: 0,
+            cache: true,
+            rw: st.rewrittenUrl ? 1 : 0,
+          });
+          deliverCachedFragment(xhr, st, st.url, body, Date.now(), entry, function () {
+            if (!st || st.aborted) return;
+            // 此时 XHR 还没有执行过原生 open()，不能直接 kickNetworkSend
+            // 调原生 send()（会抛 InvalidStateError）；回到正常放行流程，
+            // 用最终的新地址打开并重放请求头后再发送。
+            openHeldNetworkRequest(xhr, st, body, true);
+          });
+          return;
+        }
+      }
+      openHeldNetworkRequest(xhr, st, body, sendNow);
     }
 
     proto.open = function (method, url) {
@@ -4429,7 +4441,9 @@
       return false;
     }
     const audioSb = getActiveSourceBuffer('audio', video);
-    if (hasBufferedRanges(audioSb)) {
+    // 只要当前 MediaSource 有音频 SourceBuffer 就要求音频连续覆盖；
+    // 空音频缓冲是“缺失”，不能在恢复检查里被当成没有音频轨而跳过。
+    if (audioSb) {
       if (!isContinuouslyBuffered(audioSb, watchFrom, ahead)) return false;
     }
     return true;
