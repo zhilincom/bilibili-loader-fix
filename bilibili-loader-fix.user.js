@@ -71,6 +71,7 @@
     maxRetries: 10,          // 分片最大重试次数
     retryInterval: 1000,     // 重试基础间隔（毫秒）
     minBufferAhead: 20,      // 缓冲目标下限（秒，10–120），提前加载后续分片
+    linkExpiryMinutes: 120,  // 链接过期/长时间未播放的刷新阈值（分钟，5–1440）
     segmentCache: true,      // 把已加载分片缓存到当前页面会话的 IndexedDB（刷新/关闭后清理）
     segmentCacheLimitMB: 512, // 分片缓存上限（MB，32–4096）
     disableJumpGaps: true,   // 关闭 dash.js 的 jumpGaps（预判跳段）
@@ -161,6 +162,20 @@
     refreshCount: 0,
     lastError: '',
     pendingRefresh: null,
+    observedAt: 0,        // 首次观察到当前视频链接的时刻（用于长时间未播放判断）
+    lastPlaybackAt: 0,    // 最近一次实际播放前进的时刻
+    // 过期播放前的地址闸门：新地址就绪前，媒体请求不打开、不发送，绝不使用旧链接。
+    gate: {
+      active: false,
+      failed: false,
+      attempts: 0,
+      reason: '',
+      err: '',
+      startedAt: 0,
+      retryTimer: null,
+      waiters: [],
+      releaseWaiters: null,
+    },
   };
 
   // WBI 校验参数缓存。B 站的 wbi_img 密钥会轮换，因此只在内存中短时缓存。
@@ -318,6 +333,7 @@
     cfg.maxRetries = clamp(parseInt(cfg.maxRetries, 10) || DEFAULTS.maxRetries, 1, 100);
     cfg.retryInterval = clamp(parseInt(cfg.retryInterval, 10) || DEFAULTS.retryInterval, 200, 10000);
     cfg.minBufferAhead = clamp(parseInt(cfg.minBufferAhead, 10) || DEFAULTS.minBufferAhead, 10, 120);
+    cfg.linkExpiryMinutes = clamp(parseInt(cfg.linkExpiryMinutes, 10) || DEFAULTS.linkExpiryMinutes, 5, 1440);
     cfg.segmentCacheLimitMB = clamp(parseInt(cfg.segmentCacheLimitMB, 10) || DEFAULTS.segmentCacheLimitMB, 32, 4096);
     cfg.waitTimeout = clamp(parseInt(cfg.waitTimeout, 10) || DEFAULTS.waitTimeout, 5, 120);
     return cfg;
@@ -853,6 +869,7 @@
         maxRetries: config.maxRetries,
         retryInterval: config.retryInterval,
         minBufferAhead: config.minBufferAhead,
+        linkExpiryMinutes: config.linkExpiryMinutes,
         segmentCache: config.segmentCache !== false,
         segmentCacheLimitMB: config.segmentCacheLimitMB,
         waitTimeout: config.waitTimeout,
@@ -1043,6 +1060,7 @@
         maxRetries: config.maxRetries,
         retryInterval: config.retryInterval,
         minBufferAhead: config.minBufferAhead,
+        linkExpiryMinutes: config.linkExpiryMinutes,
         segmentCache: config.segmentCache !== false,
         segmentCacheLimitMB: config.segmentCacheLimitMB,
         waitTimeout: config.waitTimeout,
@@ -1385,6 +1403,7 @@
       <div class="bili-fix-row"><label for="bili-fix-max-retries">最大重试次数</label><input id="bili-fix-max-retries" type="number" min="1" max="100" step="1"></div>
       <div class="bili-fix-row"><label for="bili-fix-retry-interval">重试间隔（毫秒）</label><input id="bili-fix-retry-interval" type="number" min="200" max="10000" step="100"></div>
       <div class="bili-fix-row"><label for="bili-fix-buffer-ahead">提前加载时长（秒）</label><input id="bili-fix-buffer-ahead" type="number" min="10" max="120" step="1"></div>
+      <div class="bili-fix-row"><label for="bili-fix-link-expiry">链接过期时间（分钟）</label><input id="bili-fix-link-expiry" type="number" min="5" max="1440" step="5"></div>
       <div class="bili-fix-row"><label for="bili-fix-segment-cache">分片缓存到磁盘（刷新/关闭后清空）</label><input id="bili-fix-segment-cache" type="checkbox"></div>
       <div class="bili-fix-row"><label for="bili-fix-cache-limit">分片缓存上限（MB）</label><input id="bili-fix-cache-limit" type="number" min="32" max="4096" step="32"></div>
       <div class="bili-fix-row"><label for="bili-fix-wait-timeout">等待超时（秒）</label><input id="bili-fix-wait-timeout" type="number" min="5" max="120" step="1"></div>
@@ -1403,7 +1422,7 @@
         <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-diag">清空诊断日志</button>
         <button class="bili-fix-btn bili-fix-btn-small" data-action="clear-cache">清空本页缓存</button>
       </div>
-      <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。提前加载时长设置缓冲目标下限（10–120 秒，默认 20 秒），只抬高低于该值的目标，不降低更大的目标。</div>
+      <div class="bili-fix-hint">修改最大重试次数后，对之后发起的片段请求生效；弹窗里的「继续重试」只调整当前页面内的重试提示阈值，不修改最大重试次数，刷新后恢复。提前加载时长设置缓冲目标下限（10–120 秒，默认 20 秒），只抬高低于该值的目标，不降低更大的目标。链接过期时间（5–1440 分钟，默认 120 分钟）用于判断页面长时间未播放或地址临近过期；过期后点击播放会先刷新播放地址，再请求分片，实际过期时刻还会取 B 站地址里 deadline 与“最近取得地址时间 + 此设置”中更早的一个。</div>
       <div class="bili-fix-hint">分片缓存保存在当前页面的浏览器磁盘存储里（IndexedDB）：只在本页内回退/拖动时命中，刷新或关闭页面后失效并自动清理，未及清理的残留会在下次打开 B 站页面时清扫；不会保存成普通的视频文件。</div>
       </div>
     `;
@@ -1434,6 +1453,7 @@
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
     const bufferAhead = $('bili-fix-buffer-ahead');
+    const linkExpiry = $('bili-fix-link-expiry');
     const segmentCache = $('bili-fix-segment-cache');
     const cacheLimit = $('bili-fix-cache-limit');
     const waitTimeout = $('bili-fix-wait-timeout');
@@ -1445,6 +1465,7 @@
     if (maxRetries) maxRetries.value = config.maxRetries;
     if (retryInterval) retryInterval.value = config.retryInterval;
     if (bufferAhead) bufferAhead.value = config.minBufferAhead;
+    if (linkExpiry) linkExpiry.value = config.linkExpiryMinutes;
     if (segmentCache) segmentCache.checked = config.segmentCache !== false;
     if (cacheLimit) cacheLimit.value = config.segmentCacheLimitMB;
     if (waitTimeout) waitTimeout.value = config.waitTimeout;
@@ -1461,12 +1482,14 @@
     const maxRetries = $('bili-fix-max-retries');
     const retryInterval = $('bili-fix-retry-interval');
     const bufferAhead = $('bili-fix-buffer-ahead');
+    const linkExpiry = $('bili-fix-link-expiry');
     const segmentCache = $('bili-fix-segment-cache');
     const cacheLimit = $('bili-fix-cache-limit');
     const waitTimeout = $('bili-fix-wait-timeout');
     config.maxRetries = clamp(parseInt(maxRetries && maxRetries.value, 10) || DEFAULTS.maxRetries, 1, 100);
     config.retryInterval = clamp(parseInt(retryInterval && retryInterval.value, 10) || DEFAULTS.retryInterval, 200, 10000);
     config.minBufferAhead = clamp(parseInt(bufferAhead && bufferAhead.value, 10) || DEFAULTS.minBufferAhead, 10, 120);
+    config.linkExpiryMinutes = clamp(parseInt(linkExpiry && linkExpiry.value, 10) || DEFAULTS.linkExpiryMinutes, 5, 1440);
     config.segmentCache = !!($('bili-fix-segment-cache') && $('bili-fix-segment-cache').checked);
     config.segmentCacheLimitMB = clamp(parseInt(cacheLimit && cacheLimit.value, 10) || DEFAULTS.segmentCacheLimitMB, 32, 4096);
     config.waitTimeout = clamp(parseInt(waitTimeout && waitTimeout.value, 10) || DEFAULTS.waitTimeout, 5, 120);
@@ -1489,6 +1512,7 @@
       maxRetries: config.maxRetries,
       retryInterval: config.retryInterval,
       minBufferAhead: config.minBufferAhead,
+      linkExpiryMinutes: config.linkExpiryMinutes,
       segmentCache: config.segmentCache,
       segmentCacheLimitMB: config.segmentCacheLimitMB,
     });
@@ -2873,39 +2897,202 @@
       })();
     }
 
-  proto.open = function (method, url) {
-    restoreSyntheticXhr(this);
-    const st = this.__biliFixReq || (this.__biliFixReq = {});
-    clearDelay(this);
-    st.method = method;
-    st.url = String(url == null ? '' : url);
-    // B 站播放器仍持有旧清单，每次发分片请求时都会带着旧 URL。open 时按文件名
-    // 查最新地址映射：有就用新签名地址，没有则保持原地址，不改动 Range/请求头。
-    const rewritten = rewriteMediaRequestUrl(st.url);
-    st.rewrittenUrl = rewritten !== st.url ? rewritten : '';
-    st.headers = {};
-    st.range = '';
-    st.aborted = false;
-    st.isFragment = false;
-    st.identity = '';
-    st.cacheKey = '';
-    st.cacheHit = false;
-    if (rewritten !== st.url) {
-      const args = Array.prototype.slice.call(arguments);
-      args[1] = rewritten;
-      return originalOpen.apply(this, args);
+    function captureXhrProps(xhr) {
+      const props = { responseType: '', timeout: 0, withCredentials: false };
+      try { props.responseType = xhr.responseType || ''; } catch (err) {}
+      try {
+        const timeout = Number(xhr.timeout);
+        if (isFinite(timeout)) props.timeout = timeout;
+      } catch (err) {}
+      try { props.withCredentials = !!xhr.withCredentials; } catch (err) {}
+      return props;
     }
-    return originalOpen.apply(this, arguments);
-  };
+
+    function restoreXhrProps(xhr, props) {
+      if (!props) return;
+      try { if (props.responseType) xhr.responseType = props.responseType; } catch (err) {}
+      try { xhr.timeout = props.timeout; } catch (err) {}
+      try { xhr.withCredentials = props.withCredentials; } catch (err) {}
+    }
+
+    function addGateWaiter(xhr, st) {
+      const gate = sourceLinks.gate;
+      if (!gate || !gate.active || !st) return;
+      st.gateWaiter = true;
+      if (gate.waiters.indexOf(xhr) < 0) gate.waiters.push(xhr);
+    }
+
+    function removeGateWaiter(xhr, st) {
+      if (st) st.gateWaiter = false;
+      const gate = sourceLinks.gate;
+      if (!gate) return;
+      const index = gate.waiters.indexOf(xhr);
+      if (index >= 0) gate.waiters.splice(index, 1);
+      // 播放器主动放弃了最后一个等待请求：如果刷新已失败，就退出闸门，
+      // 后续新的播放操作/媒体请求可以重新触发一次刷新。
+      if (gate.active && gate.failed && gate.waiters.length === 0 &&
+          !gate.retryTimer && !sourceLinks.pendingRefresh) {
+        gate.active = false;
+        gate.failed = false;
+        gate.attempts = 0;
+        gate.reason = '';
+        gate.err = '';
+        diag('script', 'link-gate', { phase: 'abandoned' });
+      }
+    }
+
+    function releaseGateWaiters(waiters) {
+      const list = Array.isArray(waiters) ? waiters : [];
+      for (let i = 0; i < list.length; i++) {
+        const xhr = list[i];
+        const st = xhr && xhr.__biliFixReq;
+        if (!st) continue;
+        st.gateWaiter = false;
+        if (st.aborted) {
+          st.pendingSend = null;
+          st.deferredOpen = false;
+          st.reopenOnRelease = false;
+          continue;
+        }
+        openHeldRequest(xhr, st);
+      }
+    }
+
+    function openHeldRequest(xhr, st) {
+      if (!st || st.aborted) return;
+      const finalUrl = rewriteMediaRequestUrl(st.url);
+      if (!finalUrl || finalUrl === st.url) {
+        // 刷新后的新清单没有覆盖这个文件：绝不能退回旧有效期链接。
+        // 打开但不发送，然后派发 error 让 dash.js 走自己的失败重试。
+        diag('script', 'link-gate-unmapped', {
+          rid: st.rid,
+          id: st.identity,
+          u: diagUrl(st.url),
+          r: st.range,
+        });
+        const args = (st.openArgs || [st.method, st.url]).slice();
+        args[1] = st.url;
+        st.deferredOpen = false;
+        st.reopenOnRelease = false;
+        st.nativeOpened = true;
+        st.pendingSend = null;
+        try {
+          originalOpen.apply(xhr, args);
+          restoreXhrProps(xhr, st.preOpenProps || { responseType: '', timeout: 0, withCredentials: false });
+          try {
+            xhr.dispatchEvent(new pageWindow.ProgressEvent('error', { lengthComputable: false, loaded: 0, total: 0 }));
+          } catch (err) {
+            try { xhr.dispatchEvent(new pageWindow.Event('error')); } catch (err2) {}
+          }
+        } catch (err) {
+          warn('放行未映射分片失败', err);
+        }
+        return;
+      }
+      const props = captureXhrProps(xhr);
+      const args = (st.openArgs || [st.method, st.url]).slice();
+      args[1] = finalUrl;
+      st.deferredOpen = false;
+      st.reopenOnRelease = false;
+      st.nativeOpened = true;
+      try {
+        originalOpen.apply(xhr, args);
+        restoreXhrProps(xhr, props);
+        const headers = st.headerList || [];
+        for (let i = 0; i < headers.length; i++) {
+          try {
+            originalSetRequestHeader.call(xhr, headers[i][0], headers[i][1]);
+          } catch (err) {}
+        }
+        st.rewrittenUrl = finalUrl !== st.url ? finalUrl : '';
+        diag('xhr', 'gate-open', {
+          rid: st.rid,
+          id: st.identity,
+          rw: st.rewrittenUrl ? 1 : 0,
+          holdMs: st.gateStartedAt ? Date.now() - st.gateStartedAt : -1,
+        });
+        if (st.pendingSend) {
+          const body = st.pendingSend.body;
+          st.pendingSend = null;
+          kickNetworkSend(xhr, st, body, Date.now());
+        }
+      } catch (err) {
+        warn('放行被拦截分片失败', err);
+        st.pendingSend = null;
+      }
+    }
+
+    proto.open = function (method, url) {
+      const xhr = this;
+      restoreSyntheticXhr(xhr);
+      const st = xhr.__biliFixReq || (xhr.__biliFixReq = {});
+      if (st.gateWaiter) removeGateWaiter(xhr, st);
+      clearDelay(xhr);
+
+      const originalUrl = String(url == null ? '' : url);
+      const openArgs = Array.prototype.slice.call(arguments);
+      openArgs[1] = originalUrl;
+      const media = isMediaRequestUrl(originalUrl);
+      // 过期链接的页面在点击播放或发起媒体请求时，先进入地址闸门：
+      // 媒体请求会延迟到新地址映射就绪后再真正 open/send，绝不尝试旧链接。
+      if (media) maybeStartStaleGateForMedia(originalUrl);
+      const gateActive = !!(sourceLinks.gate && sourceLinks.gate.active);
+      const rewritten = media ? rewriteMediaRequestUrl(originalUrl) : originalUrl;
+
+      st.method = method;
+      st.url = originalUrl;
+      st.openArgs = openArgs;
+      st.rewrittenUrl = rewritten !== originalUrl ? rewritten : '';
+      st.headers = {};
+      st.headerList = [];
+      st.range = '';
+      st.aborted = false;
+      st.isFragment = false;
+      st.identity = '';
+      st.cacheKey = '';
+      st.cacheHit = false;
+      st.deferredOpen = false;
+      st.reopenOnRelease = false;
+      st.nativeOpened = false;
+      st.pendingSend = null;
+      st.gateWaiter = false;
+      st.rid = 0;
+      st.sentAt = 0;
+      st.gateStartedAt = 0;
+
+      if (gateActive && media) {
+        st.deferredOpen = true;
+        st.gateStartedAt = Date.now();
+        addGateWaiter(xhr, st);
+        diag('xhr', 'gate-defer', { u: diagUrl(originalUrl), r: st.range });
+        return;
+      }
+
+      if (rewritten !== originalUrl) {
+        const args = openArgs.slice();
+        args[1] = rewritten;
+        const ret = originalOpen.apply(xhr, args);
+        st.nativeOpened = true;
+        return ret;
+      }
+      const ret = originalOpen.apply(xhr, openArgs);
+      st.nativeOpened = true;
+      return ret;
+    };
 
     proto.setRequestHeader = function (name, value) {
-      const st = this.__biliFixReq;
+      const xhr = this;
+      const st = xhr.__biliFixReq;
       if (st) {
         const lower = String(name).toLowerCase();
-        st.headers[lower] = String(value);
-        if (lower === 'range') st.range = String(value);
+        const valueText = String(value);
+        st.headers[lower] = valueText;
+        if (lower === 'range') st.range = valueText;
+        if (!st.headerList) st.headerList = [];
+        st.headerList.push([String(name), valueText]);
+        if (st.deferredOpen || !st.nativeOpened) return;
       }
-      return originalSetRequestHeader.apply(this, arguments);
+      return originalSetRequestHeader.apply(xhr, arguments);
     };
 
     proto.send = function (body) {
@@ -2933,6 +3120,30 @@
       st.sentAt = 0;
       st.cacheHit = false;
       st.cacheKey = '';
+
+      const gate = sourceLinks.gate;
+      if (gate && gate.active) {
+        // 分片请求已在闸门内：保存 body，等新地址就绪后统一 open + send。
+        st.pendingSend = { body: body };
+        if (!st.deferredOpen && st.nativeOpened) st.reopenOnRelease = true;
+        addGateWaiter(xhr, st);
+        diag('xhr', 'gate-hold', {
+          rid: st.rid,
+          id: st.identity,
+          u: diagUrl(url),
+          r: st.range,
+          reopen: st.reopenOnRelease ? 1 : 0,
+        });
+        return;
+      }
+
+      if (st.deferredOpen) {
+        // 正常不会出现“已延迟 open 但闸门不活跃”，兜底立即用当前映射放行。
+        st.pendingSend = { body: body };
+        openHeldRequest(xhr, st);
+        return;
+      }
+
       if (segmentCacheIsActive() && String(st.method || 'GET').toUpperCase() === 'GET') {
         st.cacheKey = segmentCacheKeyFor(st.identity);
       }
@@ -2956,11 +3167,12 @@
     };
 
     proto.abort = function () {
-      const st = this.__biliFixReq;
+      const xhr = this;
+      const st = xhr.__biliFixReq;
       if (st) {
         if (st.isFragment) {
           let status = -1;
-          try { status = this.status; } catch (err) {}
+          try { status = xhr.status; } catch (err) {}
           diag('xhr', 'abort', {
             rid: st.rid,
             id: st.identity,
@@ -2974,18 +3186,24 @@
         if (st.isFragment && st.identity) {
           state.retryDoneAt.set(st.identity, Date.now());
         }
+        if (st.gateWaiter) removeGateWaiter(xhr, st);
         st.aborted = true;
+        st.pendingSend = null;
+        st.deferredOpen = false;
+        st.reopenOnRelease = false;
         if (st.delayTimer) {
           clearTimeout(st.delayTimer);
           st.delayTimer = null;
         }
-        clearDelay(this);
+        clearDelay(xhr);
       }
-      return originalAbort.apply(this, arguments);
+      return originalAbort.apply(xhr, arguments);
     };
 
+    sourceLinks.gate.releaseWaiters = releaseGateWaiters;
     log('已启用 XHR 分片重试间隔控制（延迟失败回调）');
   }
+
 
   /* =========================================================================
    * SourceBuffer 监控（音频 + 视频）
@@ -3675,6 +3893,224 @@
     return entry.url;
   }
 
+  function getLinkExpiryMs() {
+    const minutes = clamp(parseInt(config.linkExpiryMinutes, 10) || DEFAULTS.linkExpiryMinutes, 5, 1440);
+    return minutes * 60 * 1000;
+  }
+
+  function isMediaRequestUrl(url) {
+    const raw = String(url == null ? '' : url);
+    const path = raw.split('#')[0].split('?')[0];
+    return /\.m4s$/i.test(path) || /upgcxcode/i.test(path);
+  }
+
+  // 跟踪当前视频。切换视频（bvid/cid 变化）后旧地址映射必须作废，
+  // 否则会把上一个视频的文件名映射或过期时间带到新视频。
+  function syncSourceVideoForCurrent() {
+    const player = getPlayer();
+    if (!player || typeof player.getManifest !== 'function') return;
+    let manifest = null;
+    try { manifest = player.getManifest(); } catch (err) {}
+    if (!manifest) return;
+    const bvid = String(manifest.bvid || '');
+    const cid = Number(manifest.cid) || 0;
+    if (!bvid || !cid) return;
+    if (sourceLinks.bvid && (sourceLinks.bvid !== bvid || Number(sourceLinks.cid) !== cid)) {
+      sourceLinks.map = new Map();
+      sourceLinks.acquiredAt = 0;
+      sourceLinks.deadlineAt = 0;
+      sourceLinks.desiredQn = 0;
+      sourceLinks.realQ = 0;
+      sourceLinks.lastError = '';
+      sourceLinks.lastPlaybackAt = 0;
+      sourceLinks.observedAt = Date.now();
+      const gate = sourceLinks.gate;
+      if (gate.retryTimer) {
+        clearTimeout(gate.retryTimer);
+        gate.retryTimer = null;
+      }
+      const oldWaiters = gate.waiters.slice();
+      gate.active = false;
+      gate.failed = false;
+      gate.attempts = 0;
+      gate.reason = '';
+      gate.err = '';
+      gate.waiters = [];
+      for (let i = 0; i < oldWaiters.length; i++) {
+        try { oldWaiters[i].abort(); } catch (err) {}
+      }
+      diag('script', 'source-scope-reset', { bvid: bvid, cid: cid });
+    }
+    sourceLinks.bvid = bvid;
+    sourceLinks.cid = cid;
+  }
+
+  // 首次使用官方页面自带的地址时，从当前内核拿到的 URL 里读取 deadline；
+  // 已有我们的地址映射时不要用内核旧清单覆盖映射里的新 deadline。
+  function harvestObservedSourceMeta() {
+    if (sourceLinks.map.size) return;
+    const kernel = getKernel();
+    if (!kernel || typeof kernel.getCurrentPlayURLFor !== 'function') return;
+    const urls = [];
+    try {
+      const videoUrl = kernel.getCurrentPlayURLFor('video');
+      if (videoUrl) urls.push(String(videoUrl));
+    } catch (err) {}
+    try {
+      const audioUrl = kernel.getCurrentPlayURLFor('audio');
+      if (audioUrl) urls.push(String(audioUrl));
+    } catch (err) {}
+    let deadlineAt = 0;
+    for (let i = 0; i < urls.length; i++) {
+      const deadline = sourceDeadlineFromUrl(urls[i]);
+      if (deadline && (!deadlineAt || deadline < deadlineAt)) deadlineAt = deadline;
+    }
+    if (deadlineAt) sourceLinks.deadlineAt = deadlineAt;
+    if (!sourceLinks.observedAt) sourceLinks.observedAt = Date.now();
+  }
+
+  // 过期判定同时考虑三个时间：最近实际播放、最近一次地址刷新、页面首次观察到链接；
+  // 有效期限取「URL 里的 deadline」和「最近活动时间 + 用户配置」中更早的一个。
+  function getSourceLinkStaleness(now) {
+    const current = now || Date.now();
+    syncSourceVideoForCurrent();
+    if (!sourceLinks.observedAt) sourceLinks.observedAt = current;
+    if (!sourceLinks.map.size) harvestObservedSourceMeta();
+    const idleLimit = getLinkExpiryMs();
+    const lastActive = Math.max(sourceLinks.lastPlaybackAt || 0, sourceLinks.acquiredAt || 0, sourceLinks.observedAt || 0);
+    const idleMs = lastActive ? Math.max(0, current - lastActive) : 0;
+    const deadlineAt = sourceLinks.deadlineAt || 0;
+    const idleExpired = lastActive > 0 && idleMs >= idleLimit;
+    const deadlineExpired = deadlineAt > 0 && current >= deadlineAt;
+    return {
+      stale: idleExpired || deadlineExpired,
+      idleExpired: idleExpired,
+      deadlineExpired: deadlineExpired,
+      idleMs: idleMs,
+      idleLimit: idleLimit,
+      lastActive: lastActive,
+      deadlineAt: deadlineAt,
+    };
+  }
+
+  function startStaleGate(reason, meta) {
+    const gate = sourceLinks.gate;
+    if (gate.active) return false;
+    if (!isLightReloadSupported()) return false;
+    if (gate.retryTimer) {
+      clearTimeout(gate.retryTimer);
+      gate.retryTimer = null;
+    }
+    gate.active = true;
+    gate.failed = false;
+    gate.attempts = 0;
+    gate.reason = reason || '播放地址已过期，先刷新播放地址';
+    gate.err = '';
+    gate.startedAt = Date.now();
+    gate.waiters = [];
+    diag('script', 'link-gate', {
+      phase: 'start',
+      reason: gate.reason,
+      idleMs: meta ? meta.idleMs : null,
+      idleLimit: meta ? meta.idleLimit : null,
+      deadlineAt: meta ? meta.deadlineAt : 0,
+      ce: !!(meta && meta.deadlineExpired),
+      ie: !!(meta && meta.idleExpired),
+    });
+    if (!sourceLinks.pendingRefresh) attemptStaleGateRefresh(gate.reason);
+    return true;
+  }
+
+  function attemptStaleGateRefresh(reason) {
+    const gate = sourceLinks.gate;
+    if (!gate.active) return;
+    if (sourceLinks.pendingRefresh) return;
+    if (gate.retryTimer) {
+      clearTimeout(gate.retryTimer);
+      gate.retryTimer = null;
+    }
+    gate.attempts += 1;
+    const started = triggerLightSourceReload(reason || gate.reason || '播放地址已过期，刷新播放地址', { force: true });
+    if (!started && !sourceLinks.pendingRefresh) {
+      settleStaleGateFromRefresh(false, '无法开始刷新播放地址');
+    }
+  }
+
+  function settleStaleGateFromRefresh(success, err) {
+    const gate = sourceLinks.gate;
+    if (!gate || !gate.active) return;
+    if (gate.retryTimer) {
+      clearTimeout(gate.retryTimer);
+      gate.retryTimer = null;
+    }
+    if (success) {
+      gate.active = false;
+      gate.failed = false;
+      gate.err = '';
+      const waiters = gate.waiters.slice();
+      gate.waiters = [];
+      const count = waiters.length;
+      const attempts = gate.attempts;
+      gate.attempts = 0;
+      diag('script', 'link-gate', { phase: 'released', reason: gate.reason, waiters: count, attempts: attempts });
+      gate.reason = '';
+      if (typeof gate.releaseWaiters === 'function') gate.releaseWaiters(waiters);
+      return;
+    }
+    gate.failed = true;
+    gate.err = err || '刷新播放地址失败';
+    diag('script', 'link-gate', {
+      phase: 'fail',
+      reason: gate.reason,
+      err: diagText(gate.err, 160),
+      attempts: gate.attempts,
+      waiters: gate.waiters.length,
+    });
+    if (gate.attempts < 2 && gate.waiters.length > 0) {
+      showStatus('刷新播放地址失败，1.5 秒后重试…', 'warn', 2500);
+      gate.retryTimer = setTimeout(function () {
+        gate.retryTimer = null;
+        if (gate.active && !sourceLinks.pendingRefresh) {
+          gate.failed = false;
+          attemptStaleGateRefresh('刷新播放地址失败，自动重试');
+        }
+      }, 1500);
+    } else if (gate.waiters.length === 0) {
+      gate.active = false;
+      gate.failed = false;
+      gate.attempts = 0;
+      gate.reason = '';
+    } else {
+      showStatus('刷新播放地址失败，请重新点击播放', 'error', 5000);
+    }
+  }
+
+  function maybeRefreshStaleLinksOnPlay() {
+    if (!isLightReloadSupported()) return false;
+    const meta = getSourceLinkStaleness(Date.now());
+    if (!meta.stale) return false;
+    const gate = sourceLinks.gate;
+    if (gate.active) {
+      if (gate.failed && !sourceLinks.pendingRefresh && !gate.retryTimer) {
+        gate.failed = false;
+        gate.attempts = 0;
+        attemptStaleGateRefresh('再次点击播放，重新刷新播放地址');
+      }
+      return true;
+    }
+    startStaleGate('长时间未播放或播放地址已过期，先刷新播放地址', meta);
+    return true;
+  }
+
+  function maybeStartStaleGateForMedia(url) {
+    if (sourceLinks.gate.active) return false;
+    if (!isMediaRequestUrl(url) || !isLightReloadSupported()) return false;
+    const meta = getSourceLinkStaleness(Date.now());
+    if (!meta.stale) return false;
+    startStaleGate('播放地址已过期，先刷新播放地址', meta);
+    return true;
+  }
+
   async function performSourceLinkRefresh(info, reason) {
     const latest = getLightReloadInfo();
     if (!latest || latest.bvid !== info.bvid || Number(latest.cid) !== Number(info.cid)) {
@@ -3756,6 +4192,7 @@
           ct: diagRound(video.currentTime),
           paused: !!video.paused,
         });
+        if (sourceLinks.gate.active) settleStaleGateFromRefresh(true, '');
         if (!options.silentStatus) showStatus('已无缝换源，继续播放', 'ok', 3000);
         return { ok: true, mapped: result.mapped, deadlineAt: result.deadlineAt };
       } catch (err) {
@@ -3772,7 +4209,8 @@
           qn: info.qn,
           err: errText,
         });
-        showStatus('自动换源失败，继续等待重试', 'error', 5000);
+        if (sourceLinks.gate.active) settleStaleGateFromRefresh(false, errText);
+        else showStatus('自动换源失败，继续等待重试', 'error', 5000);
         return { ok: false, err: errText };
       } finally {
         state.sourceReloadBusy = false;
@@ -4318,6 +4756,9 @@
   function onTimeUpdate() {
     const video = state.video;
     if (!video) return;
+    if (!video.paused && !video.ended && !video.seeking) {
+      sourceLinks.lastPlaybackAt = Date.now();
+    }
     if (state.pendingGap) {
       if (isPendingGapBuffered(video)) {
         stopWatchdog();
@@ -4336,6 +4777,7 @@
   }
 
   function onPlaying() {
+    sourceLinks.lastPlaybackAt = Date.now();
     if (state.pendingGap) return;
     showStatus(defaultStatusText(), 'ok', 0);
   }
@@ -4343,6 +4785,9 @@
   function onPlay() {
     const video = state.video;
     if (!video) return;
+    // 长时间暂停后点击播放：先刷新播放地址，媒体请求在闸门里等新地址，
+    // 不会使用旧的有效期链接。正常播放/用户拖动不会触发这条路径。
+    maybeRefreshStaleLinksOnPlay();
     if (state.pendingGap) {
       // 等待加载不会暂停视频；如果播放器再次尝试跳过缺失片段，
       // currentTime setter 会继续拦截。
@@ -4572,6 +5017,7 @@
     if (pageWindow.__biliLoaderFixInjected) return;
     pageWindow.__biliLoaderFixInjected = true;
 
+    sourceLinks.observedAt = Date.now();
     diagInit();
     initSegmentCache();
     registerMenuCommands();
@@ -4620,6 +5066,8 @@
       getLightReloadInfo,
       sourceLinks,
       rewriteMediaRequestUrl,
+      getSourceLinkStaleness,
+      getLinkExpiryMs,
       getKernel,
       applyCoreSettings,
       segmentCacheState,

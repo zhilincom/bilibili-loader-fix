@@ -1,6 +1,6 @@
 # Bilibili 断片修复 · 油猴脚本
 
-解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成等待加载（不自动暂停视频），默认至少提前 20 秒缓冲后续内容（可在设置面板调整），并增强分片重试；第一次重试也失败后自动无缝刷新播放地址（不替换清单、不重建内核、不清缓冲、不改清晰度），换源后的重试达到上限仍失败才弹窗询问是否继续。
+解决 B 站视频播放到中间某段时，因为分片没加载成功而**直接跳过**、导致声音和画面不连续的问题。脚本会把“跳过”改成等待加载（不自动暂停视频），默认至少提前 20 秒缓冲后续内容（可在设置面板调整），并增强分片重试；第一次重试也失败后自动无缝刷新播放地址（不替换清单、不重建内核、不清缓冲、不改清晰度）；页面长时间未播放后点击播放会先刷新播放地址再请求分片（过期阈值可配置），换源后的重试达到上限仍失败才弹窗询问是否继续。
 
 同时直接监控音频 SourceBuffer，检测 B 站静音填充掩盖掉的音频空洞；支持全屏自动隐藏状态条、运行统计和油猴菜单显示/隐藏 UI。当前页面已加载的视频/音频分片还会缓存到浏览器磁盘数据库（IndexedDB），回退或拖动进度条时优先从缓存回放（刷新/关闭后自动清理）。
 
@@ -196,6 +196,29 @@ dash.js 用「当前缓冲余量 < 缓冲目标」来决定是否继续请求下
   - **跳过这一段**
   - **刷新页面**
 
+### 长时间未播放后点击播放：先刷新地址，再请求分片
+
+B 站播放地址 URL 里带有 `deadline` 参数（Unix 秒时间戳）。实测点播地址在签发后约 **7200 秒（2 小时）**过期；视频流和音频流各自都有该参数。页面如果长时间暂停，旧地址可能已经失效；点击播放后才用旧地址请求分片会先收到 403/失败，再走重试和换源，既慢又容易让多路请求一起失败。
+
+脚本现在记录当前视频的链接信息，并在以下时机检查是否过期：
+
+- 用户点击播放（`video` 的 `play` 事件）时；
+- 播放器发起新的媒体分片请求（XHR `open()`）前。
+
+过期判定同时看两个时间：
+
+- **真实过期**：当前地址里的 `deadline` 是否已经到达；
+- **空闲过期**：距离最近一次实际播放前进、最近取得新地址、首次观察到当前链接中最晚的那个时刻，是否已经超过设置里的“链接过期时间”（默认 120 分钟，范围 5–1440 分钟）。
+
+只要任一条件成立，脚本会先拉起一个“地址闸门”：
+
+1. 所有新的媒体分片（`.m4s`）XHR 都延迟真正的 `open()`/`send()`，并保留 `Range`、`responseType`、`timeout`、`withCredentials` 等参数；**不会先按旧链接发出去**。
+2. 同时按当前 `bvid/cid` 和用户请求清晰度走 WBI 签名请求刷新 `playurl`。
+3. 新地址校验通过后安装映射并释放闸门：之前等待的 XHR 直接以新签名地址打开并发送，之后的请求在 `open()` 时直接改写成新地址。
+4. 如果刷新失败，闸门保持关闭，等待中的请求不会回退到旧链接；脚本在 1.5 秒后自动重试一次，仍失败就提示“刷新播放地址失败，请重新点击播放”。用户再次点击播放会重新尝试，失败期间 B 站超时放弃的请求会被清理，不会囤积。成功后再释放剩余等待请求。
+
+闸门只拦截媒体分片请求，不影响 B 站页面接口、弹幕、播放器事件；也不暂停视频、不清缓冲、不改清晰度。诊断日志中记录 `script/link-gate`（start / released / fail / abandoned）、`xhr/gate-defer`、`xhr/gate-hold`、`xhr/gate-open` 和 `script/link-gate-unmapped`。
+
 ### 重试失败后的自动换源（轻量换源）
 
 B 站播放器自带的恢复分两级：
@@ -251,6 +274,7 @@ B 站播放器自带的恢复分两级：
 | 最大重试次数 | 10 | 单个分片在播放器内核里的最大重试次数，保存到配置。弹窗里的「继续重试」不修改这个值，只调整当前页面内的重试提示阈值（不保存，刷新后恢复） |
 | 重试间隔 | 1000 ms | 同一分片两次网络请求的最小间隔（以请求完成时刻为基准）；失败回调也按这个时间延迟。为避免与播放器约 2 秒的连接超时冲突，两者实际生效上限都是 1500 ms |
 | 提前加载时长 | 20 秒 | 缓冲目标下限（10–120 秒）；只抬高低于该值的目标，更大的目标保持不变；修改后立即生效并保存 |
+| 链接过期时间 | 120 分钟 | 长时间未播放/播放地址过期的判定阈值（5–1440 分钟）；实际过期取 URL 里的 `deadline` 与“最近取得地址/最近播放 + 本设置”中更早者；过期后点击播放先刷新播放地址，再请求分片 |
 | 分片缓存到磁盘 | 开启 | 把本页成功加载的视频/音频 `.m4s` 分片额外缓存到 IndexedDB，回退/拖动时优先回放；刷新或关闭页面后失效清理；关闭后立即停用并清空当前会话的缓存 |
 | 分片缓存上限 | 512 MB | 当前页面会话的分片缓存上限（32–4096 MB）；超过后优先淘汰最久未使用的分片 |
 | 等待超时 | 15 秒 | 进入等待状态超过该时间仍未加载成功时弹窗 |
@@ -368,11 +392,11 @@ window.__biliFix.showRetryDialog(
 | `page` | `visibilitychange` / `pageshow` / `pagehide` / `freeze` / `resume` / `focus` / `blur` |
 | `video` | `play` / `pause` / `playing` / `waiting` / `stalled` / `seeking` / `seeked` / `ended` / `loadedmetadata` / `ratechange` / `error` 等；`timeupdate`、`progress` 节流采样 |
 | `core` | dash 内核事件：`frag-start` / `frag-done` / `frag-abandon` / `frag-error`、`buffer-stalled`、`buffer-loaded`、`playback-waiting` / `playing` / `paused`、`predict-seek`、`jump-gap`、`split-gap`、`padding-frames`、`stream-init`、`error` |
-| `xhr` | 每个分片的发送（`send` / `sent`，含是否被节流排队）、回调执行（`callback` / `cb-run`，含延迟时间）、请求结果（`result` 含状态码、耗时、`Content-Range`/`Content-Length`/`Content-Type`（字段 `mime`）、响应字节数；`done` 含状态码、耗时、字节数）、`abort`（**附调用栈**，能看出是谁取消了请求） |
+| `xhr` | 每个分片的发送（`send` / `sent`，含是否被节流排队及 `rw` 是否改写地址）、回调执行（`callback` / `cb-run`，含延迟时间）、请求结果（`result` 含状态码、耗时、`Content-Range`/`Content-Length`/`Content-Type`（字段 `mime`）、响应字节数；`done` 含状态码、耗时、字节数）、`abort`（**附调用栈**，能看出是谁取消了请求）、地址闸门（`gate-defer` / `gate-hold` / `gate-open`） |
 | `cache` | 本页分片磁盘缓存：`ready`（就绪）、`store`（写入，含文件标识/字节数/总量/条数）、`hit`（命中回放）、`replay-fail`（回放失败改走网络）、`evict`（超限淘汰）、`sweep`（清理遗留会话）、`clear`（手动/配置关闭/刷新清理）、`scope-change`（切换视频清空缓存）、`error` |
 | `retry` | 每次 `requestRetryed` 的原始 `retryTimes`、`status`、`code`、`effective`（是否计入有效重试）、`cnt`（当前有效计数），并平铺当时的快照：`ct`、`rs`、`paused`、`em`（video.buffered）、`vsb`、`asb`、`k`（内核 `bufV`/`bufA`/`loadV`/`loadA`/`urlV`/`urlA` 等） |
 | `sb` | SourceBuffer `add`（含所属 MediaSource 编号 `ms`）/ `appendBuffer`（字节数、抛错）/ `updateend`（耗时、当前 buffered）/ `remove` / `abort` / `error` |
-| `script` | 脚本动作：`pause-gap`（进入等待状态；事件名沿用旧名，现在不暂停视频）、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`（手动重入口换源，start/resumed/fail）、`light-source-reload`（自动轻量换源，start/done/fail，含耗时、清晰度、播放时间、是否暂停、错误）、`auto-source-reload`（自动换源决策，mode: light）、`reset-gap` |
+| `script` | 脚本动作：`pause-gap`（进入等待状态；事件名沿用旧名，现在不暂停视频）、`nudge`（含 why：loading / no-kernel / too-soon / seek）、`watchdog`（wait / recovered / timeout）、`block-seek`、`skip-gap`、`retry-current`、`source-reload`（手动重入口换源，start/resumed/fail）、`light-source-reload`（自动无缝换源，start/done/fail，mode: url-rewrite，含耗时、清晰度、播放时间、是否暂停、错误）、`auto-source-reload`（自动换源决策，mode: url-rewrite）、`reset-gap`、`link-gate`（过期播放地址闸门：start / released / fail / abandoned）、`link-gate-unmapped`、`source-scope-reset` |
 | `dialog` | 重试弹窗 / 超时弹窗的显示与用户选择；片段加载成功后自动关闭过期重试弹窗记为 `auto-dismiss` |
 | `health` | 每 5 秒一次的状态快照：`v`（currentTime / paused / readyState / networkState / seeking / ended / duration / rate / buffered）、`vsb`、`asb`（当前视频所属 MediaSource 的视频/音频 SourceBuffer 缓冲）、`k`（内核缓冲、是否在加载、当前 CDN URL、当前缓冲目标 `stable`/`top`/`long`）、`gap`、`stats` |
 | `user` | 用户点击进度条 / 方向键的 seek 意图 |
@@ -416,7 +440,7 @@ window.__biliFix.clearDiagnostics()       // 清空当前站点保存的全部�
 
 1. **播放器改版风险**：脚本依赖 dash.js 的 `setJumpGaps`、`setFragmentLoaderRetryAttempts` 和 `requestRetryed` 事件。B 站更新播放器后，这些内部接口可能改名或移除。
 2. **不是网络修复**：脚本只改变播放器的行为，不能修复 CDN 故障、DNS 污染或本地网络问题。
-3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功。第一次重试也失败后，普通 `/video/` 页会自动走轻量换源（重新请求 playurl 后调用 `core.updateSource()`，30 秒内只触发一次）；换源后重试达到上限仍失败才弹重试弹窗。轻量换源不可用或失败时不会自动重建内核，只在弹窗里提供手动重入口（「继续重试」在地址已失效时、或超时弹窗里的「换源重载」会调用 `player.reloadAccess()`，会暂停并重建内核）。
+3. **URL 过期**：如果分片 URL 因 `deadline` 过期返回 403，重试同一个 URL 不会成功。普通 `/video/` 页面会在长时间未播放后点击播放（或新的媒体请求到来）时先判断过期，并通过地址闸门先刷新 `playurl` 再发送分片，不会尝试旧链接；刷新失败期间会保持等待并在 1.5 秒后自动重试一次，仍失败会提示重新点击播放。播放过程中如果第一次重试也失败，会自动走无缝改址换源（重新请求 playurl，只更新后续请求的地址映射，30 秒内只触发一次）；换源后重试达到上限仍失败才弹重试弹窗。自动换源不可用或失败时不会自动重建内核，只在弹窗里提供手动重入口（「继续重试」在地址已失效时、或超时弹窗里的「换源重载」会调用 `player.reloadAccess()`，会暂停并重建内核）。
 4. **长时间等待**：关闭 `jumpGaps` 后，如果缺失片段永远加载不上，视频会在空洞处自然等待（脚本不会主动暂停视频），直到超时弹窗。你可以选择“跳过这一段”继续观看；只有手动选择重入口换源或用户选择「暂停等待」时才会主动暂停/重建内核，自动轻量换源不会。
 5. **直播/互动视频/DRM**：这些场景可能使用不同的播放路径，脚本未做针对性适配。
 6. **多个视频元素**：脚本只守护页面上被识别为主播放器的第一个 `video`；广告、预览等次要视频不会被拦截。
